@@ -8,7 +8,7 @@ use macos as os;
 #[cfg(windows)]
 use windows as os;
 
-use super::{Session, VERSION, asset, binary, find, say, sha256};
+use super::{Session, VERSION, asset, binary, copy, find, say, sha256};
 use std::path::PathBuf;
 use tokio::process::Command;
 
@@ -62,8 +62,12 @@ async fn tool(
         ));
     }
     let dir = session.scratch.join(name);
-    session.unpack(&archive, &dir, &[]).await?;
     let wanted = binary(&dir, name);
+    if archive.extension().is_none() {
+        copy(&archive, &wanted)?;
+    } else {
+        session.unpack(&archive, &dir, &[]).await?;
+    }
     let file = wanted.file_name().unwrap_or_default();
     find(&dir, &|found| file == found).ok_or_else(|| format!("{url} has no {}.", file.display()))
 }
@@ -96,6 +100,19 @@ mod tests {
         let pinned = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let unpacked = tool(&session, (&url, pinned), "ffmpeg").await.unwrap_err();
         assert!(!unpacked.contains("is not the file"), "{unpacked}");
+        remove(&session.out);
+        remove(&session.log);
+    }
+
+    #[tokio::test]
+    async fn a_download_without_an_extension_is_the_program_itself() {
+        let (site, _) = serve(&[(200, "abc")]).await;
+        let session = Session::new("deploy_program").unwrap();
+        let url = format!("{site}/ffmpeg-darwin-arm64");
+        let pinned = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let program = tool(&session, (&url, pinned), "ffmpeg").await.unwrap();
+        assert_eq!(program, binary(&session.scratch.join("ffmpeg"), "ffmpeg"));
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "abc");
         remove(&session.out);
         remove(&session.log);
     }

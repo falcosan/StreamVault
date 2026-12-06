@@ -1123,8 +1123,10 @@ stays a macOS resource.
 
 `install desktop` is `src/deploy/desktop/`. On macOS it takes the release
 binary, assembles `StreamVault.app` (`Info.plist` with the `Cargo.toml`
-version, the icon, FFmpeg 7.1 and N_m3u8DL-RE 0.6.0 in `Resources/bin`), signs
-it ad hoc and replaces the one in the current folder. On Windows it installs
+version, the icon, FFmpeg and N_m3u8DL-RE 0.6.0 in `Resources/bin`), signs
+it ad hoc and replaces the one in the current folder. FFmpeg is 7.1 on x86_64
+and 6.1.1 on arm64, the static build of `eugeneware/ffmpeg-static`: the newer
+static arm64 builds need macOS 14 or later, and the app supports macOS 13. On Windows it installs
 the WebView2 runtime when it is missing (its `pv` in the registry), the
 executable, FFmpeg 7.1 (the gyan.dev essentials build) and
 N_m3u8DL-RE 0.6.0 into `%LOCALAPPDATA%\Programs\StreamVault`, with a Start menu

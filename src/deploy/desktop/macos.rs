@@ -7,8 +7,8 @@ pub const APP: &str = "StreamVault-macos";
 
 pub const FFMPEG: (&str, &str) = if cfg!(target_arch = "aarch64") {
     (
-        "https://www.osxexperts.net/ffmpeg71arm.zip",
-        "0878f3313311c2c1b2c818e7c955c0bd828c97b357fa86211b42a5c36d01e36f",
+        "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-darwin-arm64",
+        "a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584",
     )
 } else {
     (
