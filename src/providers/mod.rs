@@ -535,10 +535,15 @@ mod tests {
     async fn send_does_not_retry_connection_failures() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
-        let started = std::time::Instant::now();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok(_closed) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
         assert!(fetch_text(Client::new().get(url)).await.is_err());
-        assert!(started.elapsed() < RETRY_DELAY);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
