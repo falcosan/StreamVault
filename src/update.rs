@@ -59,7 +59,7 @@ where
     }
 }
 
-fn is_newer(remote: &str, local: &str) -> bool {
+pub fn is_newer(remote: &str, local: &str) -> bool {
     let parse = |v: &str| {
         v.split('.')
             .map(|part| part.parse::<u64>().ok())

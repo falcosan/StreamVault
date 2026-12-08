@@ -83,7 +83,7 @@ async fn pick(mut tvs: Vec<Tv>) -> Result<Tv, String> {
 }
 
 async fn probes(session: &Session, wanted: Option<&str>) -> Vec<Probe> {
-    let attached = android::attached(session)
+    let attached = android::attached(session, wanted)
         .await
         .into_iter()
         .map(|(serial, model)| {
@@ -157,7 +157,7 @@ fn hosts(wanted: Option<&str>) -> Vec<Ipv4Addr> {
     if let Some(address) = wanted {
         return address.parse().into_iter().collect();
     }
-    let mut hosts: Vec<Ipv4Addr> = if_addrs::get_if_addrs()
+    let own: Vec<_> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|interface| match interface.addr {
@@ -165,7 +165,11 @@ fn hosts(wanted: Option<&str>) -> Vec<Ipv4Addr> {
             IfAddr::V6(_) => None,
         })
         .filter(|address| !address.ip.is_loopback() && !address.ip.is_link_local())
+        .collect();
+    let mut hosts: Vec<Ipv4Addr> = own
+        .iter()
         .flat_map(|address| subnet(address.ip, address.netmask))
+        .filter(|host| own.iter().all(|address| address.ip != *host))
         .collect();
     hosts.sort_unstable();
     hosts.dedup();
@@ -249,6 +253,12 @@ mod tests {
     #[test]
     fn a_chosen_address_is_the_only_host_scanned() {
         assert_eq!(hosts(Some("192.0.2.7")), [Ipv4Addr::new(192, 0, 2, 7)]);
+        let scanned = hosts(None);
+        for interface in if_addrs::get_if_addrs().unwrap_or_default() {
+            if let IpAddr::V4(ip) = interface.ip() {
+                assert!(!scanned.contains(&ip), "{ip} is this computer");
+            }
+        }
         assert!(hosts(Some("emulator-5554")).is_empty());
     }
 

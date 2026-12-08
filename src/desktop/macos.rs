@@ -78,7 +78,10 @@ mod tests {
         let (open, opened) = (dir.join("open"), dir.join("opened"));
         std::fs::write(
             &open,
-            format!("#!/bin/sh\necho \"$@\" > '{}'\n", opened.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                opened.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 const WASM: &str = "wasm32-unknown-unknown";
+const DX: &str = "0.7.10";
+const DIOXUS: &str = "name = \"dioxus\"\nversion = \"";
 const PUBLIC: &str = "dx/streamvault/release/web/public";
 const ENTRY: &str = r#"<script type="module" async src=""#;
 const BOOT: &str = include_str!("../../../assets/js/boot.js");
@@ -106,8 +108,14 @@ pub fn stage(public: &Path, dir: &Path, sync: Option<&SyncConfig>) -> Result<(),
 fn boot(index: &str) -> Result<String, String> {
     let entry =
         between(index, ENTRY, "\"").ok_or("The web build has no app script in index.html.")?;
+    let script = format!(r#"{ENTRY}{entry}"></script>"#);
+    if !index.contains(&script) {
+        return Err(format!(
+            "index.html loads {entry} with a tag this installer does not know."
+        ));
+    }
     Ok(index.replace(
-        &format!(r#"{ENTRY}{entry}"></script>"#),
+        &script,
         &format!(
             r#"<script src="boot.js" data-version="{VERSION}" data-entry="{entry}"></script>"#
         ),
@@ -116,8 +124,7 @@ fn boot(index: &str) -> Result<String, String> {
 
 async fn dx(session: &Session, root: &Path) -> Result<PathBuf, String> {
     let lock = read(&root.join("Cargo.lock"))?;
-    let version = between(&lock, "name = \"dioxus\"\nversion = \"", "\"")
-        .ok_or("Cargo.lock has no dioxus version.")?;
+    let version = between(&lock, DIOXUS, "\"").ok_or("Cargo.lock has no dioxus version.")?;
     let installed = Command::new("dx")
         .arg("--version")
         .output()
@@ -128,6 +135,11 @@ async fn dx(session: &Session, root: &Path) -> Result<PathBuf, String> {
     if installed {
         return Ok(PathBuf::from("dx"));
     }
+    if version != DX {
+        return Err(format!(
+            "This installer can install dx {DX}, but Cargo.lock uses dioxus {version}: install dx {version} first."
+        ));
+    }
     say(format!("Installing dx {version}…"));
     let url = format!(
         "https://github.com/DioxusLabs/dioxus/releases/download/v{version}/dx-{ARCH}-{}.{}",
@@ -135,7 +147,7 @@ async fn dx(session: &Session, root: &Path) -> Result<PathBuf, String> {
         os::ARCHIVE
     );
     let archive = session
-        .download(&url, &format!("dx.{}", os::ARCHIVE))
+        .download_pinned(&url, &format!("dx.{}", os::ARCHIVE), os::DX_SHA256)
         .await?;
     let dir = session.scratch.join("dx");
     let dx = binary(&dir, "dx");
@@ -150,7 +162,10 @@ async fn dx(session: &Session, root: &Path) -> Result<PathBuf, String> {
 
 async fn target(session: &Session) -> Result<(), String> {
     let installed = session
-        .output(Command::new("rustup").args(["target", "list", "--installed"]))
+        .feed(
+            Command::new("rustup").args(["target", "list", "--installed"]),
+            "",
+        )
         .await?;
     if installed.lines().all(|target| target != WASM) {
         session
@@ -165,6 +180,116 @@ async fn target(session: &Session) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::check::serve;
+
+    #[test]
+    fn the_pinned_dx_is_the_dioxus_in_cargo_lock() {
+        let lock = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock")).unwrap();
+        assert_eq!(between(&lock, DIOXUS, "\""), Some(DX));
+    }
+
+    #[cfg(unix)]
+    mod release_signature {
+        use super::*;
+        use crate::check::scratch_dir;
+        use serde_json::{Value, json};
+        use std::process::Output;
+
+        fn succeeded(output: Output) {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn der(signature: &[u8]) -> Vec<u8> {
+            let integer = |half: &[u8]| {
+                let start = half
+                    .iter()
+                    .position(|&byte| byte != 0)
+                    .unwrap_or(half.len() - 1);
+                let value = [&[0][..usize::from(half[start] >= 0x80)], &half[start..]].concat();
+                [vec![0x02, value.len() as u8], value].concat()
+            };
+            let body = [integer(&signature[..32]), integer(&signature[32..])].concat();
+            [vec![0x30, body.len() as u8], body].concat()
+        }
+
+        #[test]
+        fn a_release_is_signed_the_way_boot_js_checks_it() {
+            let dir = scratch_dir("bundle_signed");
+            let (public, out) = (dir.join("public"), dir.join("tv"));
+            let index = r#"<script type="module" async src="/./assets/app-1.js"></script>"#;
+            write(&public.join("index.html"), index).unwrap();
+            for name in ["hls-2.js", "app_bg-3.wasm"] {
+                write(&public.join("assets").join(name), name).unwrap();
+            }
+            let entry = public.join("assets/app-1.js");
+            write(&entry, r#"fetch("/./assets/app_bg-3.wasm")"#).unwrap();
+            let openssl = |args: &[&str]| {
+                let command = std::process::Command::new("openssl")
+                    .args(args)
+                    .current_dir(&dir)
+                    .output();
+                succeeded(command.unwrap());
+            };
+            openssl(&[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                "key.pem",
+            ]);
+            openssl(&["ec", "-in", "key.pem", "-pubout", "-out", "key.pub"]);
+            let bundle = |out: &Path| {
+                std::process::Command::new(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bundle.sh"),
+                )
+                .arg("tv")
+                .args([&public, out])
+                .env("TV_UPDATE_KEY", read(&dir.join("key.pem")).unwrap())
+                .output()
+                .unwrap()
+            };
+            succeeded(bundle(&out));
+            let manifest: Value =
+                serde_json::from_str(&read(&out.join("tv.json")).unwrap()).unwrap();
+            assert_eq!(manifest["version"], VERSION);
+            let shell = between(BOOT, "const SHELL = ", ";").unwrap();
+            assert_eq!(manifest["shell"].to_string(), shell);
+            assert_eq!(manifest["entry"], "app-1.js");
+            assert_eq!(manifest["wasm"], "app_bg-3.wasm");
+            assert_eq!(manifest["scripts"], json!(["hls-2.js"]));
+            let listed: Manifest = serde_json::from_value(manifest).unwrap();
+            assert_eq!(listed.files.len(), 3);
+            for file in listed.files {
+                assert_eq!(sha256(&out.join(&file.name)).unwrap(), file.sha256);
+            }
+            assert_eq!(read(&out.join("index.html")).unwrap(), index);
+            let signature = std::fs::read(out.join("tv.sig")).unwrap();
+            assert_eq!(signature.len(), 64);
+            write(&dir.join("tv.der"), der(&signature)).unwrap();
+            openssl(&[
+                "dgst",
+                "-sha256",
+                "-verify",
+                "key.pub",
+                "-signature",
+                "tv.der",
+                "tv/tv.json",
+            ]);
+            write(&entry, "app-1.js").unwrap();
+            let refused = bundle(&dir.join("refused"));
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("app-1.js does not load app_bg-3.wasm")
+            );
+            remove(&dir);
+        }
+    }
 
     #[tokio::test]
     async fn a_file_that_is_not_the_one_tv_json_lists_is_refused() {
@@ -203,6 +328,7 @@ mod tests {
             )
         );
         assert!(boot("<head></head>").is_err());
+        assert!(boot(&index.replace("></script>", " defer></script>")).is_err());
     }
 
     #[test]

@@ -35,11 +35,12 @@ temp="$(mktemp -d)"
 trap 'rm -rf "$temp"' EXIT
 input=/dev/null
 { : </dev/tty; } 2>/dev/null && input=/dev/tty
-if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
+manifest="$(dirname "${BASH_SOURCE[0]:-}")/../Cargo.toml"
+if [[ -f "${BASH_SOURCE[0]:-}" && -f "$manifest" ]]; then
   command_line_tools
   rust "$temp"
   say "Building the installer…"
-  cargo run --quiet --manifest-path "$(dirname "${BASH_SOURCE[0]}")/../Cargo.toml" --no-default-features --features deploy -- "$1" <"$input"
+  cargo run --quiet --manifest-path "$manifest" --no-default-features --features deploy -- "$1" <"$input"
 else
   curl -fsSL "$INSTALLER" -o "$temp/install" || die "Failed to download the StreamVault installer"
   chmod +x "$temp/install"

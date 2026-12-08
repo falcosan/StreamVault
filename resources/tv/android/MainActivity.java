@@ -5,6 +5,7 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.util.AtomicFile;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.JavascriptInterface;
@@ -16,11 +17,11 @@ import android.webkit.WebViewClient;
 import android.window.OnBackInvokedDispatcher;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
@@ -34,10 +35,10 @@ public final class MainActivity extends Activity {
     private static final String TAG = "StreamVault";
     private static final String HOST = "appassets.androidplatform.net";
     private static final String INDEX = "index.html";
+    private static final String SYNC = "sync.json";
+    private static final String SYNC_ENTRY = ".Sync";
     private static final String BODY = "x-streamvault-body";
     private static final String RESPONSE_URL = "x-streamvault-url";
-    private static final int TIMEOUT_MS = 30_000;
-    private static final int MAX_REDIRECTS = 20;
     private static final Map<String, String> TYPES = Map.of(
             "html", "text/html",
             "js", "text/javascript",
@@ -55,8 +56,13 @@ public final class MainActivity extends Activity {
                     binary += String.fromCharCode(byte);
                   }
                   const headers = new Headers(request.headers);
-                  headers.set("%s", StreamVault.keep(btoa(binary)));
-                  return send(new Request(request, { headers }));
+                  const body = StreamVault.keep(btoa(binary));
+                  headers.set("%s", body);
+                  try {
+                    return await send(new Request(request, { headers }));
+                  } finally {
+                    StreamVault.discard(body);
+                  }
                 };
                 window.fetch = async (input, init) => {
                   const response = await relay(new Request(input, init));
@@ -73,6 +79,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (getIntent().getComponent() != null && SYNC_ENTRY.equals(getIntent().getComponent().getShortClassName())) {
+            keepSync(getIntent().getStringExtra("sync"));
+        }
         web = new WebView(this);
         web.setBackgroundColor(Color.TRANSPARENT);
         WebSettings settings = web.getSettings();
@@ -105,6 +114,32 @@ public final class MainActivity extends Activity {
         String id = UUID.randomUUID().toString();
         bodies.put(id, Base64.decode(body, Base64.DEFAULT));
         return id;
+    }
+
+    @JavascriptInterface
+    public void discard(String id) {
+        bodies.remove(id);
+    }
+
+    private AtomicFile sync() {
+        return new AtomicFile(new File(getFilesDir(), SYNC));
+    }
+
+    private void keepSync(String json) {
+        AtomicFile file = sync();
+        if (json == null || json.isEmpty()) {
+            file.delete();
+            return;
+        }
+        FileOutputStream out = null;
+        try {
+            out = file.startWrite();
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(out);
+        } catch (IOException e) {
+            file.failWrite(out);
+            Log.w(TAG, "Cannot keep the sync settings", e);
+        }
     }
 
     private void back() {
@@ -150,7 +185,9 @@ public final class MainActivity extends Activity {
         String name = path == null || path.equals("/") ? INDEX : path.substring(1);
         String extension = name.substring(name.lastIndexOf('.') + 1);
         try {
-            InputStream data = name.equals(INDEX) ? index() : getAssets().open("www/" + name);
+            InputStream data = name.equals(INDEX) ? index()
+                    : name.equals(SYNC) ? sync().openRead()
+                    : getAssets().open("www/" + name);
             return new WebResourceResponse(TYPES.get(extension), null, data);
         } catch (IOException e) {
             return new WebResourceResponse("text/plain", null, 404, "Not Found", Map.of(), empty());
@@ -182,7 +219,7 @@ public final class MainActivity extends Activity {
 
     private static WebResourceResponse forward(
             String url, String method, Map<String, String> headers, byte[] body, String origin) throws IOException {
-        HttpURLConnection connection = open(url, method, headers, body);
+        HttpURLConnection connection = Redirects.open(url, method, headers, body);
         int status = connection.getResponseCode();
         if (status < 200 || status > 599 || (status >= 300 && status < 400)) {
             throw new IOException("unusable status " + status);
@@ -210,43 +247,6 @@ public final class MainActivity extends Activity {
                 reason != null && reason.matches("[\\x20-\\x7E]+") ? reason : String.valueOf(status),
                 response,
                 data == null ? empty() : data);
-    }
-
-    private static HttpURLConnection open(String url, String method, Map<String, String> headers, byte[] body)
-            throws IOException {
-        for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-            HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setInstanceFollowRedirects(false);
-            connection.setConnectTimeout(TIMEOUT_MS);
-            connection.setReadTimeout(TIMEOUT_MS);
-            connection.setRequestMethod(method);
-            for (Map.Entry<String, String> header : headers.entrySet()) {
-                connection.setRequestProperty(header.getKey(), header.getValue());
-            }
-            if (body != null) {
-                connection.setDoOutput(true);
-                try (OutputStream out = connection.getOutputStream()) {
-                    out.write(body);
-                }
-            }
-            int status = connection.getResponseCode();
-            String location = connection.getHeaderField("Location");
-            if (status < 300 || status >= 400 || location == null) {
-                return connection;
-            }
-            connection.disconnect();
-            URL from = new URL(url);
-            URL to = new URL(from, location);
-            if (!to.getProtocol().equals(from.getProtocol()) || !to.getAuthority().equals(from.getAuthority())) {
-                headers.remove("Authorization");
-            }
-            url = to.toString();
-            if (status == 303 || ((status == 301 || status == 302) && method.equals("POST"))) {
-                method = "GET";
-                body = null;
-            }
-        }
-        throw new IOException("too many redirects");
     }
 
     private static Map<String, String> allow(String origin) {

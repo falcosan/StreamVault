@@ -8,11 +8,13 @@
   const STORE = "update";
   const OPEN_ATTEMPTS = 20;
   const RETRY_MS = 250;
+  const DOWNLOAD_MS = 300000;
   const script = document.currentScript;
   const installed = {
     version: script.dataset.version,
     entry: script.dataset.entry,
   };
+  const build = `${installed.version} ${installed.entry}`;
 
   const open = (attempt) =>
     new Promise((resolve, reject) => {
@@ -59,9 +61,18 @@
   };
 
   const download = async (url, type) => {
-    const response = await fetch(url, { cache: "no-store" });
-    if (!response.ok) throw new Error(`${response.status} for ${url}`);
-    return response[type]();
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), DOWNLOAD_MS);
+    try {
+      const response = await fetch(url, {
+        cache: "no-store",
+        signal: stop.signal,
+      });
+      if (!response.ok) throw new Error(`${response.status} for ${url}`);
+      return await response[type]();
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   const hex = (buffer) =>
@@ -126,7 +137,7 @@
 
   const startUpdate = async () => {
     const status = await read("status");
-    if (status?.installed === installed.version && status.state !== "trying") {
+    if (status?.installed === build && status.state !== "trying") {
       try {
         const bundle = await read("bundle");
         const manifest = await verify(bundle);
@@ -153,12 +164,16 @@
 
   window.streamvault = {
     latest: async () => JSON.parse(await download(MANIFEST, "text")).version,
-    install: async () => {
+    install: async (offered) => {
       try {
         const text = await download(MANIFEST, "text");
         const base = `${RELEASES}/download/v${JSON.parse(text).version}`;
         const signature = await download(`${base}/tv.sig`, "arrayBuffer");
         const manifest = await signed(text, signature);
+        if (manifest.version !== offered)
+          throw new Error(
+            `StreamVault ${manifest.version} is not the update offered (${offered})`,
+          );
         if (manifest.shell > SHELL)
           throw new Error(
             `StreamVault ${manifest.version} needs a new installation: run the TV install again from your computer`,
@@ -171,7 +186,7 @@
           bundle: { manifest: text, signature, files },
           status: {
             version: manifest.version,
-            installed: installed.version,
+            installed: build,
             state: "new",
           },
         });

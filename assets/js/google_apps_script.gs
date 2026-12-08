@@ -80,12 +80,15 @@ function wins_(a, b) {
 }
 
 function sync_(state, body, now) {
+  const since = Number(body.since) || 0;
+  const restored = body.id === state.id && since > state.seq;
+  if (restored) state.id = Utilities.getUuid();
   const device = String(body.device || '');
   const changes = Array.isArray(body.changes)
     ? body.changes.slice(0, MAX_CHANGES)
     : [];
   const touched = new Set();
-  let changed = false;
+  let changed = restored;
   for (const change of changes) {
     if (
       !change ||
@@ -116,8 +119,7 @@ function sync_(state, body, now) {
       changed = true;
     }
   }
-  const since = Number(body.since) || 0;
-  const reset = since < state.floor || since > state.seq;
+  const reset = restored || since < state.floor || since > state.seq;
   const entries = Object.entries(state.entries)
     .filter(([key, entry]) => reset || entry.seq > since || touched.has(key))
     .map(([key, entry]) => ({

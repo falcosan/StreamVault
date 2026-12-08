@@ -295,11 +295,11 @@ fn settle() {
     let Some(document) = document() else {
         return;
     };
-    if let Some(key) = PENDING.with_borrow(Clone::clone) {
-        if let Ok(Some(target)) = document.query_selector(&format!("[data-focus=\"{key}\"]")) {
-            PENDING.set(None);
-            reveal(&target);
-        }
+    if let Some(key) = PENDING.with_borrow(Clone::clone)
+        && let Ok(Some(target)) = document.query_selector(&format!("[data-focus=\"{key}\"]"))
+    {
+        PENDING.set(None);
+        reveal(&target);
         return;
     }
     if focused().is_none()

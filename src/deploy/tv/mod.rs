@@ -68,7 +68,12 @@ fn sync_config(saved: Option<&str>, env: impl Fn(&str) -> Option<String>) -> Opt
 }
 
 fn wanted(answer: &str) -> bool {
-    !(answer.starts_with(['n', 'N']) || answer == "off")
+    let answer = answer.trim().to_ascii_lowercase();
+    answer.is_empty() || answer.starts_with('y') || ["on", "1", "true"].contains(&answer.as_str())
+}
+
+fn confirmed(answer: Option<&str>) -> bool {
+    answer.is_some_and(|answer| answer.starts_with(['y', 'Y']))
 }
 
 #[cfg(test)]
@@ -110,8 +115,16 @@ mod tests {
     }
 
     #[test]
-    fn only_no_or_off_leaves_sync_out() {
-        assert!(wanted("") && wanted("y") && wanted("on"));
-        assert!(!wanted("n") && !wanted("No") && !wanted("off"));
+    fn only_a_clear_yes_puts_sync_in() {
+        assert!(wanted("") && wanted("y") && wanted("Yes") && wanted("on") && wanted("ON"));
+        assert!(wanted("1") && wanted("true") && wanted(" y "));
+        assert!(!wanted("n") && !wanted("No") && !wanted("off") && !wanted("OFF"));
+        assert!(!wanted("0") && !wanted("false") && !wanted("nope") && !wanted("x"));
+    }
+
+    #[test]
+    fn only_a_yes_reinstalls_an_app_another_computer_signed() {
+        assert!(confirmed(Some("y")) && confirmed(Some("Yes")));
+        assert!(!confirmed(Some("")) && !confirmed(Some("n")) && !confirmed(None));
     }
 }

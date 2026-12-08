@@ -78,17 +78,22 @@ impl Sdb {
     pub async fn push(&mut self, path: &str, data: &[u8]) -> Result<()> {
         let stream = self.open("sync:").await?;
         let target = format!("{path},{FILE_MODE}");
-        self.write(&stream, &frame(b"SEND", target.as_bytes()))
-            .await?;
-        for chunk in data.chunks(SYNC_DATA.min(self.max_data - 8)) {
-            self.write(&stream, &frame(b"DATA", chunk)).await?;
-        }
         let time = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| u32::try_from(time.as_secs()).unwrap_or(u32::MAX));
-        self.write(&stream, &[*b"DONE", time.to_le_bytes()].concat())
-            .await?;
+        let frames = std::iter::once(frame(b"SEND", target.as_bytes()))
+            .chain(
+                data.chunks(SYNC_DATA.min(self.max_data - 8))
+                    .map(|chunk| frame(b"DATA", chunk)),
+            )
+            .chain(std::iter::once([*b"DONE", time.to_le_bytes()].concat()));
         let mut status = Vec::new();
+        for frame in frames {
+            if let Some(answer) = self.write(&stream, &frame).await? {
+                status = answer;
+                break;
+            }
+        }
         self.fill(&stream, &mut status, 8).await?;
         if !status.starts_with(b"OKAY") {
             let (words, _) = status.as_chunks::<4>();
@@ -99,7 +104,7 @@ impl Sdb {
                 String::from_utf8_lossy(&status[8..end])
             )));
         }
-        self.write(&stream, &frame(b"QUIT", &[])).await
+        self.write(&stream, &frame(b"QUIT", &[])).await.map(drop)
     }
 
     async fn open(&mut self, service: &str) -> Result<Stream> {
@@ -127,18 +132,23 @@ impl Sdb {
         }
     }
 
-    async fn write(&mut self, stream: &Stream, data: &[u8]) -> Result<()> {
+    async fn write(&mut self, stream: &Stream, data: &[u8]) -> Result<Option<Vec<u8>>> {
         for chunk in data.chunks(self.max_data) {
             self.send(WRTE, stream.local, stream.remote, chunk).await?;
             loop {
-                match self.next(stream.local).await?.command {
+                let message = self.next(stream.local).await?;
+                match message.command {
                     OKAY => break,
+                    WRTE => {
+                        self.send(OKAY, stream.local, stream.remote, &[]).await?;
+                        return Ok(Some(message.data));
+                    }
                     CLSE => return Err(Error::from(ErrorKind::ConnectionAborted)),
                     _ => {}
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn read(&mut self, stream: &Stream) -> Result<Option<Vec<u8>>> {
@@ -212,11 +222,11 @@ fn frame(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
-    struct Device {
+    pub(crate) struct Device {
         socket: TcpStream,
     }
 
@@ -270,9 +280,28 @@ mod tests {
             self.send(OKAY, 7, host, &[]).await;
             write.data
         }
+
+        pub(crate) async fn pushed(&mut self) -> Vec<u8> {
+            let host = self.open("sync:").await;
+            let mut stream = Vec::new();
+            while !stream.windows(4).any(|window| window == b"DONE") {
+                stream.extend(self.take(host).await);
+            }
+            self.send(WRTE, 7, host, b"OKAY\0\0\0\0").await;
+            assert_eq!(self.receive().await.command, OKAY);
+            assert_eq!(self.take(host).await, b"QUIT\0\0\0\0");
+            stream
+        }
+
+        pub(crate) async fn answer(&mut self, command: &str, output: &[u8]) {
+            let host = self.open(&format!("shell:{command}")).await;
+            self.send(WRTE, 7, host, output).await;
+            assert_eq!(self.receive().await.command, OKAY);
+            self.send(CLSE, 7, host, &[]).await;
+        }
     }
 
-    async fn pair(max_data: u32) -> (Sdb, Device) {
+    pub(crate) async fn pair(max_data: u32) -> (Sdb, Device) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (sdb, device) = tokio::join!(
@@ -343,6 +372,41 @@ mod tests {
         let error = sdb.push("/tmp/app.wgt", b"wgt").await.unwrap_err();
         assert_eq!(error.to_string(), "the TV refused /tmp/app.wgt: read-only");
         tv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_push_the_tv_refuses_midway_reports_its_reason() {
+        let (mut sdb, mut device) = pair(64).await;
+        let tv = tokio::spawn(async move {
+            let host = device.open("sync:").await;
+            device.take(host).await;
+            device
+                .send(WRTE, 7, host, &frame(b"FAIL", b"No space left on device"))
+                .await;
+            while device.receive().await.command != OKAY {}
+        });
+        let error = sdb.push("/tmp/app.wgt", &[0; 300]).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the TV refused /tmp/app.wgt: No space left on device"
+        );
+        tv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_with_a_broken_header_or_an_absurd_length_is_refused() {
+        let absurd = (MAX_DATA + 1) as u32;
+        for header in [[OKAY, 7, 1, 0, 0, OKAY], [OKAY, 7, 1, absurd, 0, !OKAY]] {
+            let (mut sdb, mut device) = pair(4096).await;
+            let tv = tokio::spawn(async move {
+                device.receive().await;
+                let header = header.map(u32::to_le_bytes).concat();
+                device.socket.write_all(&header).await.unwrap();
+            });
+            let error = sdb.shell("0 getduid").await.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            tv.await.unwrap();
+        }
     }
 
     #[tokio::test]

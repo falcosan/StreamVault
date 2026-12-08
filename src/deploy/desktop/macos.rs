@@ -51,13 +51,17 @@ pub async fn install(session: &Session) -> Result<(), String> {
             )
             .await?;
     }
+    let installed = std::env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join(BUNDLE);
     let mut bins = Vec::new();
-    for tool in super::tools(session).await? {
+    for (tool, pinned) in super::tools(session, &installed.join("Contents/Resources/bin")).await? {
         let bin = contents
             .join("Resources/bin")
             .join(tool.file_name().unwrap_or_default());
         copy(&tool, &bin)?;
         executable_by_all(&bin)?;
+        write(&super::stamp(&bin), pinned)?;
         bins.push(bin);
     }
     session
@@ -72,9 +76,6 @@ pub async fn install(session: &Session) -> Result<(), String> {
             )
             .await?;
     }
-    let installed = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join(BUNDLE);
     replace_dir(&installed, |staged| copy_dir(&app, staged))?;
     say(format!(
         "StreamVault {VERSION} installed: {}",

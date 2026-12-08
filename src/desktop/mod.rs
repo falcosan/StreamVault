@@ -28,6 +28,7 @@ pub use storage::{load_language, load_replica, save_language, save_replica};
 use tokio::sync::Semaphore;
 pub use update::install as install_update;
 use uuid::Uuid;
+use views::AlreadyOpen;
 pub use views::{DownloadsView, EntryActions};
 
 #[cfg(not(windows))]
@@ -38,9 +39,15 @@ use windows as os;
 pub use os::CAST_SCREEN;
 
 const MAX_DOWNLOADS: usize = 2;
+const RELAUNCHED: &str = "--relaunched";
 static DOWNLOAD_SLOTS: Semaphore = Semaphore::const_new(MAX_DOWNLOADS);
 
 pub fn launch(app: fn() -> Element) {
+    let app = if storage::claim_app(std::env::args().any(|arg| arg == RELAUNCHED)) {
+        app
+    } else {
+        AlreadyOpen
+    };
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new().with_disable_context_menu(true).with_window(
@@ -110,8 +117,16 @@ impl Device {
     pub fn local(self, playback: Playback) -> Playback {
         let (entry, season, episode) =
             (&playback.entry, playback.season, playback.episode.as_ref());
-        let file = download::saved_file(&self.downloads.peek(), entry, season, episode)
-            .or_else(|| download::local_file(&self.config.read(), entry, season, episode));
+        let file =
+            download::saved_file(&self.downloads.peek(), entry, season, episode).or_else(|| {
+                download::local_file(
+                    &self.config.read(),
+                    &self.downloads.peek(),
+                    entry,
+                    season,
+                    episode,
+                )
+            });
         match file {
             Some(file) => with_file(playback, file),
             None => playback,
@@ -124,11 +139,22 @@ impl Device {
         season: Option<u32>,
         episode: Option<&Episode>,
     ) -> Option<Status> {
-        let saved = download::status(&self.downloads.read(), entry, season, episode);
-        saved.or_else(|| {
-            download::local_file(&self.config.read(), entry, season, episode)
-                .map(|_| Status::Completed)
-        })
+        download::status(&self.downloads.read(), entry, season, episode)
+    }
+
+    fn on_disk(
+        self,
+        entry: &MediaEntry,
+        season: Option<u32>,
+        episode: Option<&Episode>,
+    ) -> Option<PathBuf> {
+        download::local_file(
+            &self.config.read(),
+            &self.downloads.peek(),
+            entry,
+            season,
+            episode,
+        )
     }
 
     fn download(
@@ -147,6 +173,7 @@ impl Device {
         let download = Download::new(&self.config.read(), entry, season, episode);
         let mut downloads = self.downloads.write();
         downloads.retain(|d| !d.is_for(entry, season, episode));
+        let download = download.apart_from(&downloads);
         downloads.push(download.clone());
         storage::save_downloads(&downloads);
         drop(downloads);
@@ -201,18 +228,11 @@ impl Device {
     }
 
     fn resume_downloads(self, app: AppState) {
-        spawn_forever(async move {
-            if !storage::claim_downloads().await {
-                return;
+        for download in self.downloads.peek().iter() {
+            if download.status == Status::Queued {
+                self.fetch(app, download.clone());
             }
-            for download in self.downloads.peek().iter() {
-                if download.status == Status::Queued
-                    && !self.tasks.peek().contains_key(&download.id)
-                {
-                    self.fetch(app, download.clone());
-                }
-            }
-        });
+        }
     }
 
     fn stop_downloads(mut self) {

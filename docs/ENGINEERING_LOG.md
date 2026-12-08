@@ -60,11 +60,12 @@ StreamVault/            one crate, one device feature per build
 │   │                   install on Windows, from the release or this clone),
 │   │                   tv/ (discover the TV, get the bundle, then tizen or
 │   │                   android: install the tools, sign, install, launch)
-│   └── build.rs        Windows: the app icon as an exe resource, from the logo
+│   └── build.rs        Windows: AppIcon.ico as an exe resource
 ├── assets/             style.css and player.js for every device; tv.css
 │                       (10-foot overlay), storage.js and boot.js (the update
 │                       loader) for the TV, hls.js for the TV and Windows
 ├── resources/          packaging: desktop/macos/ (Info.plist, AppIcon.icns),
+│                       desktop/windows/AppIcon.ico,
 │                       tv/ (tizen/config.xml, android/ manifest, WebView host
 │                       and banner)
 ├── scripts/            install (`desktop` or `tv`: one file that bash and
@@ -249,8 +250,13 @@ dx build --release --platform web --debug-symbols false
 The sync endpoint and token are not in the WASM: the TV deploy reads them from
 the desktop app's `sync.json` (or `STREAMVAULT_SYNC_URL`,
 `STREAMVAULT_SYNC_TOKEN`), asks first, so a TV in someone else's home can be
-installed without them, and writes them into the package as `sync.json`, which
-the app reads when it starts. The same bundle therefore serves every TV, which
+installed without them, and writes them into the Samsung package as
+`sync.json`, which the app reads when it starts. Android lets any app read an
+installed `.apk`, so there the installer opens the app through the `.Sync`
+alias with `--es sync '<json>'` instead; the alias requires
+`android.permission.DUMP`, which `adb shell` holds and other apps cannot, and
+`MainActivity` keeps the JSON in an `AtomicFile` in its private storage and
+serves it as `sync.json` (an empty value removes it). The same bundle therefore serves every TV, which
 the updates of §13.6 rely on.
 
 > **Gotcha.** `dx` emits web-absolute asset paths (`/./assets/…`). The TV loads
@@ -537,8 +543,8 @@ fetches the embed page from a hidden frame on vixcloud's own site (gotcha 64).
 - `JoinSet` → `futures::join_all`: there is no tokio runtime in the browser,
   and results now keep provider order.
 - Retry back-off sleeps with `tokio::time::sleep` natively and `gloo-timers`
-  on WASM; AnimeUnity's auth cache uses `web_time::Instant` (std's panics on
-  `wasm32-unknown-unknown`).
+  on WASM. AnimeUnity, whose login a TV cannot do (§9.1), is left out of the
+  WASM build.
 - A small `Http` wrapper applies the request timeout per request, because WASM
   `reqwest` has no client-level timeout. All providers share one client without
   a cookie store: StreamingCommunity serves its catalogue, search, title pages
@@ -837,7 +843,11 @@ replaced by a per-key last-writer-wins map:
   different one means the document was wiped: the replica marks everything it
   holds as pending and restarts from sequence 0, so it uploads what it has and
   pulls the whole new document. Comparing sequences missed a wipe whenever the
-  device's cursor was at or below the rebuilt document's sequence. An answer
+  device's cursor was at or below the rebuilt document's sequence. Each request
+  carries the `id` the device knows; a device of the same document whose cursor
+  is past its sequence means an earlier copy was restored from Drive's version
+  history, so the script gives the document a new `id` and every device
+  rebuilds it the same way instead of resetting to the older values. An answer
   without an `id` (an older script) only resets. The userscript's replica
   follows the same rules.
 - macOS and TV run the same loop (`sync::run`): the replica is the store
@@ -866,7 +876,9 @@ userscript at the same time. The old document is migrated on first use.
 ## 13. Android TV, Google TV, Fire TV and the autonomous deploy
 
 The same web bundle runs on Android in a WebView, wrapped by one Java class
-(`resources/tv/android/MainActivity.java`) and built without Gradle: `aapt2`
+(`resources/tv/android/MainActivity.java`, with the redirects of its native
+requests in `Redirects.java`, which `RedirectsTest.java` checks on a plain JDK)
+and built without Gradle: `aapt2`
 links the manifest, the icon (`assets/img/raster/logo_raster_small.png`), the
 banner (`banner.xml`, a 320×180 dp layer list centring the icon on its own
 background) and the bundle as assets, `javac` + `d8` compile the activity (D8
@@ -1114,17 +1126,23 @@ a clean Windows needs no Visual C++ redistributable. The `macos` job builds
 `StreamVault-macos` and `StreamVault-install-macos` for arm64 and x86_64, joins
 each pair with `lipo` and signs them ad hoc: files downloaded with `curl` or by
 the installer carry no quarantine attribute, so Gatekeeper does not stop them
-without a Developer ID. `src/build.rs` makes the executable's icon from the app
-logo `assets/img/raster/logo_raster_small.png` at 16 to 256 px, as resource
-32512, which `dioxus-desktop` also loads for the window and taskbar icon;
-`image` and `embed-resource` are build dependencies of the `desktop` feature
-only. `resources/desktop/macos/AppIcon.icns` keeps the macOS icon shape, so it
-stays a macOS resource.
+without a Developer ID. `src/build.rs` links
+`resources/desktop/windows/AppIcon.ico`, the app logo
+`assets/img/raster/logo_raster_small.png` at 16 to 256 px, as resource 32512,
+which `dioxus-desktop` also loads for the window and taskbar icon;
+`embed-resource` is a build dependency of the `desktop` feature only. Like
+`resources/desktop/macos/AppIcon.icns`, which keeps the macOS icon shape, the
+`.ico` is made again by hand when the logo changes. Before any release job, the
+`test` job runs the tests on `macos-latest` (desktop, deploy and TV, the only
+runner with JavaScriptCore) and `windows-latest` (desktop and deploy), plus the
+plain-Java test of the Android redirects, on every push to `main`.
 
 `install desktop` is `src/deploy/desktop/`. On macOS it takes the release
 binary, assembles `StreamVault.app` (`Info.plist` with the `Cargo.toml`
 version, the icon, FFmpeg and N_m3u8DL-RE 0.6.0 in `Resources/bin`), signs
-it ad hoc and replaces the one in the current folder. FFmpeg is 7.1 on x86_64
+it ad hoc and replaces the one in the current folder. Next to each tool it
+writes the SHA-256 of the pinned download it came from, so an update keeps the
+tools already installed and downloads them only when the pin changes. FFmpeg is 7.1 on x86_64
 and 6.1.1 on arm64, the static build of `eugeneware/ffmpeg-static`: the newer
 static arm64 builds need macOS 14 or later, and the app supports macOS 13. On Windows it installs
 the WebView2 runtime when it is missing (its `pv` in the registry), the
@@ -1132,7 +1150,8 @@ executable, FFmpeg 7.1 (the gyan.dev essentials build) and
 N_m3u8DL-RE 0.6.0 into `%LOCALAPPDATA%\Programs\StreamVault`, with a Start menu
 shortcut (WScript.Shell) and a per-user uninstall entry (`reg add`); a running
 executable is renamed aside, which Windows allows, so an update replaces it in
-place.
+place; the name it gets is its own, so a later install while it still runs is
+not blocked, and the next install removes it.
 
 Both desktop apps check the latest release (`HEAD /releases/latest`, which
 redirects to `/releases/tag/v<version>`) and update by downloading their
@@ -1224,6 +1243,23 @@ Samsung installs use no external tool on either.
 | 64  | StreamingCommunity does not play on a Samsung TV             | a `file://` page sends an empty `Referer` whatever `fetch` or XHR asks for (measured on a TV), but the widget may script a frame from another site                  | fetch the embed page from a hidden frame on vixcloud's `robots.txt`                                            |
 | 65  | the subtitle button reads _Subtitles:_ and nothing more      | WebKit adds a caption track found in the stream with no label or language, and with subtitles on and none in the chosen language the first track is picked          | a track with neither is named _Unknown_, as Safari names it                                                    |
 | 66  | _Playback failed: fragLoadTimeOut_ in the middle of a film   | hls.js retries a timed-out segment only 4 times, with no wait, and audio, video and segmented subtitles share that count, so a stall of 30 to 50 s ends playback    | timeouts get `errorRetry`'s 1–8 s backoff and twice its tries, 6 for each                                      |
+| 67  | two windows erase each other's Continue Watching             | every process saved its own copy of the state over the other's                                                                                                      | one app at a time; only a relaunch after an update waits for the lock (gotcha 56)                              |
+| 68  | the phone resumes from before the last minute watched        | each save waited for the whole sync, and saves made meanwhile, the one on closing the tab included, were dropped                                                    | save locally at once and let the sync run behind it                                                            |
+| 69  | an OVA resumes at another episode's time and plays its file  | an episode number the site gives as text took the episode's place in the list, which a real episode could have; progress and downloads matched episodes by number   | a number that cannot be read comes after the highest one; progress and downloads match the episode's id (`same_place`) |
+| 70  | a finale left in its last seconds stays in Continue Watching | near the end only the loaded list was searched for the next episode; the next season was looked up only when the video ended                                        | near the end the saved episode finishes the same way as at the end |
+| 71  | a second Windows install fails while StreamVault still runs  | the replaced executable kept the fixed name `StreamVault.old`, and Windows cannot overwrite a running one                                                           | each install sets the old copy aside under a name of its own and removes those left by earlier installs |
+| 72  | a RaiPlay film opens as a series with no episodes            | the search learns film or series from one request per card; when it failed the card stayed a series, and details asked it for seasons                               | details read the programme page once and take the kind and the seasons from it |
+| 73  | the TV stops offering updates after a network drop           | `boot.js` fetched with no time limit, so one stalled request held the hourly check and the install for the rest of the session                                      | every download is aborted after five minutes |
+| 74  | a failed download says only _N_m3u8DL-RE exited: 1_          | N_m3u8DL-RE writes its errors to standard output, which was read only for progress                                                                                  | its `ERROR` lines are kept, once each, and added to the message |
+| 75  | the TV scan finds an "Android TV" that is this computer      | the scan covered every address of each network, this computer's own included                                                                                        | the computer's own addresses are skipped |
+| 76  | the TV refuses its update: _1.3.3 is not the update offered_ | the check stops once it finds a newer version and kept that one; a later release made the install refuse what the server now serves                                 | the install reads the latest release again and takes it when it is newer |
+| 77  | the browser skips an episode that shares its number          | the userscript took the next higher number, the apps the next (number, id)                                                                                          | the userscript orders episodes like the apps |
+| 78  | the first download after a launch fails now and then         | the launch cleanup read the work folders while deleting old ones, and could see a download that had just started                                                    | the folders to remove are listed before the app opens |
+| 79  | _Downloaded_ opens an empty Downloads screen                 | the file was found on disk (another Mac, or a list set aside) but this Mac has no record of it                                                                      | a file known only on disk is shown in Finder or Explorer |
+| 80  | offline, the search says _No results found_                  | every site failed, and the failures were only logged                                                                                                                | when every site fails, the search and the home page show the error |
+| 81  | the Android TV sync token shows in `ps`                      | the installer passed it to `adb shell am start` as an argument                                                                                                      | the token goes in a randomly named file the TV deletes as it reads it |
+| 82  | a season finished in the browser stays in Continue Watching  | the watch page lists only its own season, so at a season's end the userscript found no next episode and wrote nothing                                               | the userscript loads the next season's page and queues its first episode, like the apps |
+| 83  | settings back to defaults after setting up a new Mac         | a missing `config.json` was written with the defaults, even when iCloud had simply not downloaded it yet                                                            | the app never writes `config.json`; without one it uses the defaults |
 
 ---
 
@@ -1276,8 +1312,8 @@ Samsung installs use no external tool on either.
   `windows` and `macos` jobs of `deploy.yml` have published every release
   since v1.1.5. The inlined hls.js the Windows app streams with played in the
   macOS app, not yet in WebView2.
-- On the TV, AnimeUnity's cookie-based login cannot work under browser header
-  rules (§9.1). Its search failed with HTTP 405 until `domains.json` followed the
+- AnimeUnity's cookie-based login cannot work under browser header rules
+  (§9.1), so the TV build leaves it out. Its search failed with HTTP 405 until `domains.json` followed the
   site's move to `animeunity.co` (the old domain's 301 turned the POST into a GET).
 - Aurora accepts the realm token but answers 403 `access.denied.geoblocked`
   outside Italy, and its homepages carry no `X-REALM-DPLAY` token, so videos of

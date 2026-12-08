@@ -225,7 +225,7 @@ fn EpisodeRow(entry: MediaEntry, season: u32, episode: Episode, progress: Option
         div { class: "episode-item",
             button {
                 class: "episode",
-                "data-focus": "episode-{season}-{number}",
+                "data-focus": "episode-{season}-{episode.id}",
                 aria_label: (t.play_episode)(&number, &title),
                 onclick: move |_| app.play_episode(season, play.clone()),
                 span { class: "episode-thumb",

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const CSS: &str = include_str!("../assets/style/style.css");
+pub const CSS: &str = include_str!("../assets/style/style.css");
 const LOAD_MORE_THRESHOLD: f64 = 1200.0;
 const STATE_RETRY: Duration = Duration::from_secs(10);
 
@@ -219,8 +219,10 @@ impl AppState {
         self.search.busy.set(true);
         self.search.results.set(Vec::new());
         restart(self.search.task, async move {
-            let found = self.providers().await.search(&query).await;
-            self.search.results.set(search::rank(found, &query));
+            match self.providers().await.search(&query).await {
+                Ok(found) => self.search.results.set(search::rank(found, &query)),
+                Err(e) => self.report(text().search_failed, e),
+            }
             self.search.busy.set(false);
         });
         true
@@ -259,8 +261,10 @@ impl AppState {
     async fn load_catalog(mut self) {
         self.error.set(None);
         self.catalog.loading.set(true);
-        let entries = self.providers().await.catalog().await;
-        self.catalog.items.set(entries);
+        match self.providers().await.catalog().await {
+            Ok(entries) => self.catalog.items.set(entries),
+            Err(e) => self.report(text().catalog_failed, e),
+        }
         self.catalog.done.set(false);
         self.catalog.loading.set(false);
     }
@@ -395,12 +399,19 @@ impl AppState {
     }
 
     pub fn prepare_details(mut self, entry: &MediaEntry, season: Option<u32>) {
-        let shown = self.details.entry.peek().as_ref() == Some(entry);
+        let shown = self
+            .details
+            .entry
+            .peek()
+            .as_ref()
+            .is_some_and(|shown| shown.key() == entry.key());
         let listed = shown
             && !self.details.seasons.peek().is_empty()
             && !self.details.episodes.peek().is_empty()
             && *self.details.season.peek() == season;
-        self.details.entry.set(Some(entry.clone()));
+        if !shown {
+            self.details.entry.set(Some(entry.clone()));
+        }
         match next_list(entry, season, shown, listed) {
             List::Keep => {}
             List::Load => self.load_details(entry.clone(), season),
@@ -500,13 +511,14 @@ impl AppState {
     }
 
     pub fn progress(self, time: f64, duration: f64) {
-        let playback = self.playback.peek();
-        let Some(playback) = playback.as_ref() else {
+        let Some(item) = self.playback.peek().as_ref().map(|p| p.at(time, duration)) else {
             return;
         };
-        let episodes = self.details.episodes.peek();
-        let episodes = of_season(*self.details.season.peek(), &episodes, playback.season);
-        self.update_watch(|items| watch::record(items, playback.at(time, duration), episodes));
+        if !watch::ending(time, duration) {
+            self.update_watch(|items| watch::record(items, item));
+        } else if watch::left_at(&self.watch.peek(), &item) {
+            self.finished();
+        }
     }
 
     pub fn finished(self) {
@@ -593,7 +605,7 @@ impl AppState {
     }
 
     async fn provider(self, entry: &MediaEntry) -> ProviderResult<Arc<dyn Provider>> {
-        self.providers().await.get(entry.provider)
+        self.providers().await.get(entry)
     }
 
     async fn providers(self) -> Providers {
@@ -746,15 +758,19 @@ pub fn cancel(mut slot: CopyValue<Option<Task>>) {
     }
 }
 
-#[component]
-pub fn App() -> Element {
-    let mut app = use_context_provider(AppState::new);
+pub fn use_document_lang() {
     use_effect(|| {
         document::eval(&format!(
             "document.documentElement.lang = {:?};",
             Lang::current().code()
         ));
     });
+}
+
+#[component]
+pub fn App() -> Element {
+    let mut app = use_context_provider(AppState::new);
+    use_document_lang();
     use_hook(move || {
         restart(app.catalog.task, async move {
             if let Some(lang) = platform::load_language().await {

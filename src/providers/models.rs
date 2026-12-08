@@ -123,19 +123,6 @@ impl MediaEntry {
         }
     }
 
-    pub fn key_at(
-        &self,
-        season: Option<u32>,
-        episode: Option<&Episode>,
-    ) -> (usize, u64, Option<u32>, Option<EpisodeOrder>) {
-        (
-            self.provider,
-            self.safe_id(),
-            season,
-            episode.map(Episode::order),
-        )
-    }
-
     pub fn is_movie(&self) -> bool {
         self.media_type == MediaType::Movie
     }
@@ -153,6 +140,34 @@ impl MediaEntry {
             _ => self.display_title(),
         }
     }
+}
+
+pub fn same_place(
+    (saved, saved_season, saved_episode): (&MediaEntry, Option<u32>, Option<&Episode>),
+    (entry, season, episode): (&MediaEntry, Option<u32>, Option<&Episode>),
+) -> bool {
+    saved.key() == entry.key()
+        && saved_season == season
+        && match (saved_episode, episode) {
+            (Some(saved), Some(episode)) => episode.matches(saved),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+pub(super) fn numbering(read: Vec<Option<EpisodeOrder>>) -> impl Iterator<Item = EpisodeOrder> {
+    let mut last = read
+        .iter()
+        .flatten()
+        .map(|(number, _)| *number)
+        .max()
+        .unwrap_or(0);
+    read.into_iter().map(move |order| {
+        order.unwrap_or_else(|| {
+            last = last.saturating_add(1);
+            (last, None)
+        })
+    })
 }
 
 pub fn next_episode<'a>(episodes: &'a [Episode], current: &Episode) -> Option<&'a Episode> {
@@ -314,10 +329,10 @@ mod tests {
             ("S01E07.5".into(), "7.5".into())
         );
         let entry = MediaEntry::default();
-        assert_ne!(
-            entry.key_at(Some(1), Some(&half)),
-            entry.key_at(Some(1), Some(&episodes[2]))
-        );
+        assert!(!same_place(
+            (&entry, Some(1), Some(&half)),
+            (&entry, Some(1), Some(&episodes[2]))
+        ));
         let whole = serde_json::to_value(&episodes[2]).unwrap();
         assert!(whole.get("part").is_none());
         let restored: Episode = serde_json::from_value(whole).unwrap();
@@ -339,10 +354,10 @@ mod tests {
                 ..found.clone()
             };
             assert_eq!(saved.key(), found.key());
-            assert_eq!(
-                saved.key_at(Some(1), Some(&pilot)),
-                found.key_at(Some(1), Some(&pilot))
-            );
+            assert!(same_place(
+                (&saved, Some(1), Some(&pilot)),
+                (&found, Some(1), Some(&pilot))
+            ));
         }
     }
 
@@ -381,6 +396,36 @@ mod tests {
         };
         assert!(saved.matches(&saved));
         assert!(!Episode::numbered(3, "").matches(&saved));
+    }
+
+    #[test]
+    fn two_episodes_with_one_number_are_two_places() {
+        let show = MediaEntry::default();
+        let third = Episode::numbered(3, "");
+        let special = Episode {
+            id: 99,
+            ..third.clone()
+        };
+        let renamed = Episode::numbered(3, "Renamed");
+        let at = |episode| (&show, Some(1), Some(episode));
+        assert!(!same_place(at(&third), at(&special)));
+        assert!(same_place(at(&third), at(&renamed)));
+        assert!(!same_place((&show, Some(2), Some(&third)), at(&third)));
+        assert!(!same_place((&show, None, None), at(&third)));
+        assert!(same_place((&show, None, None), (&show, None, None)));
+    }
+
+    #[test]
+    fn an_unreadable_number_comes_after_the_highest_one() {
+        let read = vec![Some((1, None)), None, Some((12, Some(50))), None];
+        assert_eq!(
+            numbering(read).collect::<Vec<_>>(),
+            [(1, None), (13, None), (12, Some(50)), (14, None)]
+        );
+        assert_eq!(
+            numbering(vec![None, None]).collect::<Vec<_>>(),
+            [(1, None), (2, None)]
+        );
     }
 
     #[test]

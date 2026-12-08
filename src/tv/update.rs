@@ -1,5 +1,6 @@
 use super::Device;
 use crate::app::AppState;
+use crate::update::is_newer;
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 
@@ -9,7 +10,7 @@ extern "C" {
     async fn latest_version() -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(js_namespace = streamvault, js_name = install, catch)]
-    async fn install_latest() -> Result<JsValue, JsValue>;
+    async fn install_latest(version: &str) -> Result<JsValue, JsValue>;
 
     #[wasm_bindgen(js_namespace = streamvault, js_name = confirm, catch)]
     async fn confirm_start() -> Result<JsValue, JsValue>;
@@ -27,7 +28,14 @@ pub async fn watch(device: Device) {
 
 pub fn install(app: AppState) {
     app.device.update.install(app, async {
-        install_latest().await.map(drop).map_err(|e| message(&e))
+        let version = latest().await?;
+        if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
+            return Err(format!("StreamVault {version} is not newer than this one"));
+        }
+        install_latest(&version)
+            .await
+            .map(drop)
+            .map_err(|e| message(&e))
     });
 }
 
@@ -52,27 +60,53 @@ mod tests {
 
     fn boot(name: &str, failures: &str, stored: &Value, then: &str) -> Value {
         let dir = scratch_dir(name);
-        let entry = dir.join("entry.mjs");
+        let (entry, update) = (dir.join("entry.mjs"), dir.join("update.mjs"));
         std::fs::write(&entry, "globalThis.started();").unwrap();
-        let result = run_js(&format!(
+        std::fs::write(
+            &update,
+            r#"globalThis.outcome = "started the update"; globalThis.started();"#,
+        )
+        .unwrap();
+        let script = format!(
             r#"
             var window = globalThis;
             var outcome;
-            var state;
             var location = {{ reload: () => (outcome = "reloaded") }};
             var atob = (text) => text;
             var TextEncoder = class {{ encode(text) {{ return text; }} }};
-            var TextDecoder = class {{ decode() {{ outcome = "started the bundle"; state = stored.get("status").state; return ""; }} }};
+            var TextDecoder = class {{ decode(data) {{ return data; }} }};
+            var blobs = [];
+            var Blob = class {{ constructor([data], {{ type }}) {{ this.data = data; this.type = type; }} }};
+            var URL = {{
+              createObjectURL: (blob) => {{
+                blobs.push(blob);
+                return blob.type === "text/javascript" ? {update} : `blob:${{blobs.length}}`;
+              }},
+            }};
             var crypto = {{
               subtle: {{
                 importKey: async () => ({{}}),
                 verify: async (_, key, signature) => signature === "sig",
-                digest: async (_, data) => Uint8Array.of(data === "code" ? 0xab : 0xcd).buffer,
+                digest: async (_, data) => Uint8Array.of(data === {code} ? 0xab : 0xcd).buffer,
               }},
             }};
             var releases = {{}};
-            var fetch = async (url) => {{
+            var stalled = {{}};
+            var AbortController = class {{
+              constructor() {{
+                const aborted = [];
+                this.signal = {{ addEventListener: (_, listener) => aborted.push(listener) }};
+                this.abort = () => aborted.forEach((listener) => listener());
+              }}
+            }};
+            var clearTimeout = () => {{}};
+            var fetch = async (url, {{ signal }}) => {{
               const body = releases[url.split("/").pop()];
+              if (body === stalled) {{
+                return new Promise((_, reject) =>
+                  signal.addEventListener("abort", () => reject(new Error(`${{url}} timed out`))),
+                );
+              }}
               return {{
                 ok: body !== undefined,
                 status: body === undefined ? 404 : 200,
@@ -129,29 +163,37 @@ mod tests {
               {BOOT}
             }}).then(async () => {{
               {then}
-              return JSON.stringify({{ opens, warnings, stored: Object.fromEntries(stored), outcome, state }});
+              const module = blobs.find((blob) => blob.type === "text/javascript")?.data;
+              return JSON.stringify({{ opens, warnings, stored: Object.fromEntries(stored), outcome, module }});
             }})
             "#,
             entry = Value::from(entry.to_string_lossy()),
-        ));
+            update = Value::from(update.to_string_lossy()),
+            code = Value::from(CODE),
+        );
+        let entry = entry.to_string_lossy();
+        let result = run_js(&script.replace("@entry", &entry));
         let _ = std::fs::remove_dir_all(&dir);
-        result
+        serde_json::from_str(&result.to_string().replace(&*entry, "@entry")).unwrap()
     }
 
     fn trial() -> Value {
-        json!({ "version": "1.1.2", "installed": "1.1.1", "state": "trying" })
+        json!({ "version": "1.1.2", "installed": "1.1.1 @entry", "state": "trying" })
     }
 
+    const CODE: &str = "import('/./assets/w.wasm')";
     const MANIFEST: &str = r#"{"version":"1.1.2","shell":1,"entry":"e.js","wasm":"w.wasm","scripts":[],"files":[{"name":"e.js","sha256":"ab"}]}"#;
 
     fn install(name: &str, release: &str) -> Value {
         let then = format!(
             r#"releases["tv.json"] = {manifest};
             releases["tv.sig"] = "sig";
-            releases["e.js"] = "code";
+            releases["e.js"] = {code};
+            let offered = await streamvault.latest();
             {release}
-            try {{ await streamvault.install(); }} catch (error) {{ outcome = error; }}"#,
+            try {{ await streamvault.install(offered); }} catch (error) {{ outcome = error; }}"#,
             manifest = Value::from(MANIFEST),
+            code = Value::from(CODE),
         );
         boot(name, "0", &json!({}), &then)
     }
@@ -162,8 +204,15 @@ mod tests {
         assert_eq!(installed["outcome"], "reloaded");
         assert_eq!(
             installed["stored"]["status"],
-            json!({ "version": "1.1.2", "installed": "1.1.1", "state": "new" })
+            json!({ "version": "1.1.2", "installed": "1.1.1 @entry", "state": "new" })
         );
+        let moved_on = install(
+            "install_moved_on",
+            r#"releases["tv.json"] = releases["tv.json"].replace('"version":"1.1.2"', '"version":"1.1.3"');
+            offered = await streamvault.latest();"#,
+        );
+        assert_eq!(moved_on["outcome"], "reloaded");
+        assert_eq!(moved_on["stored"]["status"]["version"], "1.1.3");
         for (name, release, refusal) in [
             (
                 "install_forged",
@@ -174,6 +223,16 @@ mod tests {
                 "install_altered",
                 r#"releases["e.js"] = "altered";"#,
                 "e.js does not match the signed update",
+            ),
+            (
+                "install_older",
+                r#"releases["tv.json"] = releases["tv.json"].replace('"version":"1.1.2"', '"version":"1.1.0"');"#,
+                "StreamVault 1.1.0 is not the update offered (1.1.2)",
+            ),
+            (
+                "install_stalled",
+                r#"releases["e.js"] = stalled;"#,
+                "e.js timed out",
             ),
             (
                 "install_newer_shell",
@@ -191,19 +250,21 @@ mod tests {
     #[test]
     fn a_new_update_starts_as_a_trial_so_a_crash_rolls_it_back() {
         let stored = json!({
-            "status": { "version": "1.1.2", "installed": "1.1.1", "state": "new" },
-            "bundle": { "manifest": MANIFEST, "signature": "sig", "files": { "e.js": "code" } },
+            "status": { "version": "1.1.2", "installed": "1.1.1 @entry", "state": "new" },
+            "bundle": { "manifest": MANIFEST, "signature": "sig", "files": { "e.js": CODE } },
         });
         let started = boot("boot_trial", "0", &stored, "");
-        assert_eq!(started["outcome"], "started the bundle");
-        assert_eq!(started["state"], "trying");
+        assert_eq!(started["outcome"], "started the update");
+        assert_eq!(started["module"], "import('blob:1')");
+        assert_eq!(started["warnings"], json!([]));
+        assert_eq!(started["stored"]["status"]["state"], "trying");
     }
 
     #[test]
     fn an_update_stored_for_another_installation_is_discarded() {
         let stored = json!({
-            "status": { "version": "1.1.2", "installed": "1.1.0", "state": "good" },
-            "bundle": { "manifest": MANIFEST, "signature": "sig", "files": { "e.js": "code" } },
+            "status": { "version": "1.1.2", "installed": "1.1.1 /./assets/other.js", "state": "good" },
+            "bundle": { "manifest": MANIFEST, "signature": "sig", "files": { "e.js": CODE } },
         });
         assert_eq!(
             boot("boot_other_install", "0", &stored, ""),
@@ -214,7 +275,7 @@ mod tests {
     #[test]
     fn a_stored_update_that_no_longer_matches_starts_the_installed_version() {
         let stored = json!({
-            "status": { "version": "1.1.2", "installed": "1.1.1", "state": "good" },
+            "status": { "version": "1.1.2", "installed": "1.1.1 @entry", "state": "good" },
             "bundle": { "manifest": MANIFEST, "signature": "sig", "files": { "e.js": "altered" } },
         });
         assert_eq!(
@@ -261,7 +322,7 @@ mod tests {
             json!({
                 "opens": 21,
                 "warnings": ["StreamVault: the downloaded update cannot be read"],
-                "stored": { "status": { "version": "1.1.2", "installed": "1.1.1", "state": "good" } },
+                "stored": { "status": { "version": "1.1.2", "installed": "1.1.1 @entry", "state": "good" } },
             })
         );
     }
@@ -274,7 +335,7 @@ mod tests {
         );
         assert_eq!(
             boot("boot_confirm", "0", &json!({}), &then)["stored"],
-            json!({ "status": { "version": "1.1.2", "installed": "1.1.1", "state": "good" } })
+            json!({ "status": { "version": "1.1.2", "installed": "1.1.1 @entry", "state": "good" } })
         );
         assert_eq!(
             boot(

@@ -1,4 +1,4 @@
-use crate::providers::{Episode, MediaEntry, MediaType, next_episode};
+use crate::providers::{Episode, MediaEntry, MediaType, next_episode, same_place};
 use serde::{Deserialize, Serialize};
 
 pub const END_MARGIN: f64 = 20.0;
@@ -31,7 +31,10 @@ impl WatchItem {
         season: Option<u32>,
         episode: Option<&Episode>,
     ) -> bool {
-        self.entry.key_at(self.season, self.episode.as_ref()) == entry.key_at(season, episode)
+        same_place(
+            (&self.entry, self.season, self.episode.as_ref()),
+            (entry, season, episode),
+        )
     }
 }
 
@@ -60,18 +63,18 @@ pub fn remove(items: &mut Vec<WatchItem>, key: (usize, u64)) {
     items.retain(|i| i.entry.key() != key);
 }
 
-pub fn record(items: &mut Vec<WatchItem>, item: WatchItem, episodes: &[Episode]) -> bool {
-    if item.current_time < 1.0 || item.duration <= 0.0 {
+pub fn record(items: &mut Vec<WatchItem>, item: WatchItem) -> bool {
+    if item.current_time < 1.0 || item.duration <= 0.0 || ending(item.current_time, item.duration) {
         return false;
     }
-    if !ending(item.current_time, item.duration) {
-        upsert(items, item);
-        return true;
-    }
-    let same_episode = items
+    upsert(items, item);
+    true
+}
+
+pub fn left_at(items: &[WatchItem], item: &WatchItem) -> bool {
+    items
         .iter()
-        .any(|i| i.is_for(&item.entry, item.season, item.episode.as_ref()));
-    same_episode && finish(items, &item, episodes)
+        .any(|i| i.is_for(&item.entry, item.season, item.episode.as_ref()))
 }
 
 pub fn finish(items: &mut Vec<WatchItem>, item: &WatchItem, episodes: &[Episode]) -> bool {
@@ -175,57 +178,46 @@ mod tests {
     #[test]
     fn record_saves_progress_before_the_end() {
         let mut items = Vec::new();
-        assert!(record(&mut items, movie_at(1, 30.0), &[]));
+        assert!(record(&mut items, movie_at(1, 30.0)));
         assert_eq!(items[0].current_time, 30.0);
     }
 
     #[test]
     fn record_ignores_startup_and_unknown_duration() {
         let mut items = Vec::new();
-        assert!(!record(&mut items, movie_at(1, 0.5), &[]));
+        assert!(!record(&mut items, movie_at(1, 0.5)));
         let unknown = WatchItem {
             duration: 0.0,
             ..movie_at(1, 30.0)
         };
-        assert!(!record(&mut items, unknown, &[]));
+        assert!(!record(&mut items, unknown));
         assert_eq!(items, []);
     }
 
     #[test]
-    fn record_near_end_removes_finished_movie() {
+    fn record_leaves_the_end_to_finish() {
         let mut items = vec![movie_at(1, 30.0)];
-        assert!(record(&mut items, movie_at(1, 85.0), &[]));
+        assert!(!record(&mut items, movie_at(1, 85.0)));
+        assert_eq!(items, [movie_at(1, 30.0)]);
+        assert!(finish(&mut items, &movie_at(1, 85.0), &[]));
         assert_eq!(items, []);
     }
 
     #[test]
-    fn record_near_end_advances_series_once() {
+    fn an_episode_ends_once_and_only_where_it_was_left() {
         let episodes = [Episode::numbered(1, ""), Episode::numbered(2, "")];
-        let mut items = vec![series_at(1, 30.0)];
-        assert!(record(&mut items, series_at(1, 90.0), &episodes));
-        assert_eq!(items[0].episode.as_ref().unwrap().number, 2);
-        assert_eq!(items[0].current_time, 0.0);
-        assert!(!record(&mut items, series_at(1, 95.0), &episodes));
-        assert_eq!(items[0].episode.as_ref().unwrap().number, 2);
-    }
-
-    #[test]
-    fn record_near_end_of_another_season_is_ignored() {
         let mut items = vec![series_at(1, 30.0)];
         let later = WatchItem {
             season: Some(2),
             ..series_at(1, 90.0)
         };
-        let episodes = [Episode::numbered(1, ""), Episode::numbered(2, "")];
-        assert!(!record(&mut items, later, &episodes));
-        assert_eq!(items, [series_at(1, 30.0)]);
-    }
-
-    #[test]
-    fn record_near_end_without_saved_item_is_ignored() {
-        let mut items = Vec::new();
-        assert!(!record(&mut items, movie_at(1, 90.0), &[]));
-        assert_eq!(items, []);
+        assert!(!left_at(&items, &later));
+        assert!(!left_at(&[], &series_at(1, 90.0)));
+        assert!(left_at(&items, &series_at(1, 90.0)));
+        assert!(finish(&mut items, &series_at(1, 90.0), &episodes));
+        assert_eq!(items[0].episode.as_ref().unwrap().number, 2);
+        assert_eq!(items[0].current_time, 0.0);
+        assert!(!left_at(&items, &series_at(1, 95.0)));
     }
 
     #[test]

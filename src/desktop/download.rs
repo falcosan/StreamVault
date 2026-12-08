@@ -1,7 +1,7 @@
 use super::config::{AppConfig, missing_ok};
 use super::os;
 use crate::app::Subtitle;
-use crate::providers::{Episode, MediaEntry, StreamUrl};
+use crate::providers::{Episode, MediaEntry, StreamUrl, same_place};
 use dioxus::logger::tracing::warn;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,25 @@ impl Download {
         season: Option<u32>,
         episode: Option<&Episode>,
     ) -> bool {
-        self.entry.key_at(self.season, self.episode.as_ref()) == entry.key_at(season, episode)
+        same_place(
+            (&self.entry, self.season, self.episode.as_ref()),
+            (entry, season, episode),
+        )
+    }
+
+    pub fn apart_from(mut self, others: &[Self]) -> Self {
+        let (Some(folder), Some(name)) = (self.file.parent(), self.file.file_name()) else {
+            return self;
+        };
+        if others
+            .iter()
+            .any(|other| other.file.parent() == Some(folder))
+        {
+            let id = self.episode.as_ref().map_or(self.entry.key().1, |e| e.id);
+            let own = format!("{} {id}", folder.file_name().unwrap_or_default().display());
+            self.file = folder.with_file_name(own).join(name);
+        }
+        self
     }
 
     pub fn restored(self, root: &Path) -> Option<Self> {
@@ -130,13 +148,19 @@ fn latest<'a>(
 
 pub fn local_file(
     config: &AppConfig,
+    downloads: &[Download],
     entry: &MediaEntry,
     season: Option<u32>,
     episode: Option<&Episode>,
 ) -> Option<PathBuf> {
     targets(config, entry, season, episode)
         .into_iter()
-        .find(|file| file.is_file())
+        .find(|file| {
+            file.is_file()
+                && downloads
+                    .iter()
+                    .all(|d| d.file != *file || d.is_for(entry, season, episode))
+        })
 }
 
 pub fn subtitles(video: &Path) -> Vec<Subtitle> {
@@ -174,6 +198,9 @@ fn sidecar(name: &str, file: &Path) -> Option<(String, u32)> {
         .strip_prefix(name)?
         .strip_prefix('.')?;
     let (language, id) = tags.rsplit_once('.').unwrap_or(("", tags));
+    if language.contains('.') {
+        return None;
+    }
     Some((language.to_owned(), id.parse().ok()?))
 }
 
@@ -183,8 +210,7 @@ fn target(
     season: Option<u32>,
     episode: Option<&Episode>,
 ) -> PathBuf {
-    let [file, _] = targets(config, entry, season, episode);
-    file
+    targets(config, entry, season, episode).swap_remove(0)
 }
 
 fn targets(
@@ -192,8 +218,8 @@ fn targets(
     entry: &MediaEntry,
     season: Option<u32>,
     episode: Option<&Episode>,
-) -> [PathBuf; 2] {
-    let (title, dir, legacy) = if let (Some(season), Some(episode)) = (season, episode) {
+) -> Vec<PathBuf> {
+    if let (Some(season), Some(episode)) = (season, episode) {
         let title = config
             .output
             .map_episode_name
@@ -204,22 +230,29 @@ fn targets(
                 &format!("{:02}{}", episode.number, episode.fraction()),
             )
             .replace("%(show_name)", &entry.name);
-        let season_dir = config
-            .serie_dir()
-            .join(sanitize_filename(&entry.name))
-            .join(format!("S{season:02}"));
-        (
-            title.clone(),
-            season_dir.join(sanitize_filename(&title)),
-            season_dir,
-        )
+        let file = format!("{}.{}", sanitize_filename(&title), config.process.extension);
+        let season_dir = |show: &str| {
+            config
+                .serie_dir()
+                .join(sanitize_filename(show))
+                .join(format!("S{season:02}"))
+        };
+        let named = season_dir(&entry.name);
+        vec![
+            season_dir(&entry.display_title())
+                .join(sanitize_filename(&title))
+                .join(&file),
+            named.join(sanitize_filename(&title)).join(&file),
+            named.join(file),
+        ]
     } else {
-        let title = entry.display_title();
-        let dir = config.movie_dir().join(sanitize_filename(&title));
-        (title, dir.clone(), dir)
-    };
-    let file = format!("{}.{}", sanitize_filename(&title), config.process.extension);
-    [dir.join(&file), legacy.join(file)]
+        let title = sanitize_filename(&entry.display_title());
+        let file = config
+            .movie_dir()
+            .join(&title)
+            .join(format!("{title}.{}", config.process.extension));
+        vec![file]
+    }
 }
 
 pub async fn run(
@@ -290,11 +323,15 @@ async fn fetch(
         .wait()
         .await
         .map_err(|e| format!("Process error: {e}"))?;
+    let errors = [progress.errors.as_slice(), &errors].concat();
     if !exit.success() {
         return Err(exit_message(exit, &errors));
     }
     if !progress.finished() {
-        return Err("N_m3u8DL-RE could not download every track".into());
+        return Err(with_errors(
+            "N_m3u8DL-RE could not download every track".into(),
+            &errors,
+        ));
     }
     let (media, subtitles) = scan_tracks(&tracks).await;
     report(Status::Muxing);
@@ -318,12 +355,21 @@ struct Progress {
     pending: Vec<u8>,
     streams: HashMap<String, (u64, u64)>,
     percent: u8,
+    errors: Vec<String>,
 }
 
 impl Progress {
     fn update(&mut self, output: impl AsRef<[u8]>) -> Option<u8> {
         static ROW: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?:Vid|Aud|Sub) ").unwrap());
+        static ERROR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"ERROR\s*:\s*([^\x1b\r\n]+)[\x1b\r\n]").unwrap());
         self.pending.extend_from_slice(output.as_ref());
+        for found in ERROR.captures_iter(&self.pending) {
+            let error = String::from_utf8_lossy(&found[1]).trim().to_owned();
+            if self.errors.len() < ERROR_LINES && !self.errors.contains(&error) {
+                self.errors.push(error);
+            }
+        }
         let starts: Vec<usize> = ROW
             .find_iter(&self.pending)
             .map(|row| row.start())
@@ -535,23 +581,31 @@ async fn remove_leftovers(work: &Path, video: &Path) {
 
 pub fn sweep(downloads: &[Download]) {
     let kept: Vec<Uuid> = downloads.iter().map(|d| d.id).collect();
-    std::thread::spawn(move || sweep_in(&work_root(), &kept));
+    let orphans = orphans(&work_root(), &kept);
+    std::thread::spawn(move || {
+        for orphan in orphans {
+            if let Err(e) = std::fs::remove_dir_all(&orphan) {
+                warn!("{} remove error: {e}", orphan.display());
+            }
+        }
+    });
 }
 
-fn sweep_in(root: &Path, kept: &[Uuid]) {
+fn orphans(root: &Path, kept: &[Uuid]) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let orphan = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| Uuid::parse_str(name).ok())
-            .is_some_and(|id| !kept.contains(&id));
-        if orphan && let Err(e) = std::fs::remove_dir_all(entry.path()) {
-            warn!("{} remove error: {e}", entry.path().display());
-        }
-    }
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| Uuid::parse_str(name).ok())
+                .is_some_and(|id| !kept.contains(&id))
+        })
+        .map(|entry| entry.path())
+        .collect()
 }
 
 fn work_root() -> PathBuf {
@@ -673,7 +727,10 @@ fn is_meaningful(line: &str) -> bool {
 }
 
 fn exit_message(exit: ExitStatus, errors: &[String]) -> String {
-    let summary = format!("N_m3u8DL-RE exited: {exit}");
+    with_errors(format!("N_m3u8DL-RE exited: {exit}"), errors)
+}
+
+fn with_errors(summary: String, errors: &[String]) -> String {
     if errors.is_empty() {
         summary
     } else {
@@ -847,16 +904,14 @@ mod tests {
     }
 
     #[test]
-    fn work_folders_no_download_owns_are_swept() {
+    fn only_work_folders_no_download_owns_are_orphans() {
         let root = scratch_dir("sweep");
         let (kept, orphan) = (Uuid::new_v4(), Uuid::new_v4());
         for dir in [kept.to_string(), orphan.to_string(), "other".into()] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        sweep_in(&root, &[kept]);
-        assert!(root.join(kept.to_string()).is_dir());
-        assert!(!root.join(orphan.to_string()).exists());
-        assert!(root.join("other").is_dir());
+        assert_eq!(orphans(&root, &[kept]), [root.join(orphan.to_string())]);
+        assert_eq!(orphans(&root.join("missing"), &[]), Vec::<PathBuf>::new());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1003,22 +1058,73 @@ mod tests {
         config.output.root_path = root.to_string_lossy().into_owned();
         let show = MediaEntry {
             name: "Lost".into(),
+            year: Some("2004".into()),
             ..Default::default()
         };
         let pilot = Episode::numbered(1, "Pilot");
-        assert_eq!(local_file(&config, &show, Some(1), Some(&pilot)), None);
-        let [file, legacy] = targets(&config, &show, Some(1), Some(&pilot));
-        assert_eq!(legacy.parent(), file.parent().and_then(Path::parent));
-        for path in [&legacy, &file] {
+        assert_eq!(local_file(&config, &[], &show, Some(1), Some(&pilot)), None);
+        let [file, named, legacy] =
+            <[PathBuf; 3]>::try_from(targets(&config, &show, Some(1), Some(&pilot))).unwrap();
+        assert!(file.starts_with(config.serie_dir().join("Lost (2004)")));
+        assert!(named.starts_with(config.serie_dir().join("Lost")));
+        assert_eq!(legacy.parent(), named.parent().and_then(Path::parent));
+        for path in [&legacy, &named, &file] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "video").unwrap();
             assert_eq!(
-                local_file(&config, &show, Some(1), Some(&pilot)).as_ref(),
+                local_file(&config, &[], &show, Some(1), Some(&pilot)).as_ref(),
                 Some(path)
             );
         }
-        assert_eq!(local_file(&config, &show, None, None), None);
+        let remake = MediaEntry {
+            year: Some("2025".into()),
+            ..show.clone()
+        };
+        std::fs::remove_file(&named).unwrap();
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(
+            local_file(&config, &[], &remake, Some(1), Some(&pilot)),
+            None
+        );
+        assert_eq!(local_file(&config, &[], &show, None, None), None);
+        let twin = Episode {
+            id: 99,
+            ..pilot.clone()
+        };
+        let owned = [Download {
+            file: file.clone(),
+            ..Download::new(&config, &show, Some(1), Some(&pilot))
+        }];
+        assert_eq!(
+            local_file(&config, &owned, &show, Some(1), Some(&twin)),
+            None
+        );
+        assert_eq!(
+            local_file(&config, &owned, &show, Some(1), Some(&pilot)),
+            Some(file)
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_episodes_with_one_label_get_folders_of_their_own() {
+        let config = AppConfig::default();
+        let show = MediaEntry {
+            name: "Lost".into(),
+            ..Default::default()
+        };
+        let pilot = Episode::numbered(1, "");
+        let twin = Episode {
+            id: 99,
+            ..pilot.clone()
+        };
+        let first = Download::new(&config, &show, Some(1), Some(&pilot));
+        let second = Download::new(&config, &show, Some(1), Some(&twin));
+        assert_eq!(second.file, first.file);
+        let second = second.apart_from(std::slice::from_ref(&first));
+        assert_ne!(second.file.parent(), first.file.parent());
+        assert_eq!(second.file.file_name(), first.file.file_name());
+        assert_eq!(first.clone().apart_from(&[]).file, first.file);
     }
 
     #[test]
@@ -1226,6 +1332,23 @@ mod tests {
         let mut progress = Progress::default();
         progress.update(failed);
         assert!(!progress.finished());
+        assert_eq!(progress.errors, ["Failed"]);
+    }
+
+    #[test]
+    fn the_downloaders_own_errors_are_kept_once_and_whole() {
+        let log = "12:00:01.000 ERROR: Response status code does not indicate success: 403 (Forbidden).\r\nAud ita 3/4 75.00%\r\n12:00:02.000 ERROR: Response status code does not indicate success: 403 (Forbidden).\r\n";
+        for size in [1, 9, log.len()] {
+            let mut progress = Progress::default();
+            for chunk in log.as_bytes().chunks(size) {
+                progress.update(chunk);
+            }
+            assert_eq!(
+                progress.errors,
+                ["Response status code does not indicate success: 403 (Forbidden)."],
+                "chunks of {size} bytes"
+            );
+        }
     }
 
     #[test]
@@ -1327,6 +1450,7 @@ mod tests {
             sidecar("forced-ita", "10"),
             sidecar("", "2"),
             sidecar("ita", "x"),
+            dir.join("Dr. House S01E01.5.ita.3.vtt"),
             dir.join("Other.ita.1.vtt"),
             dir.join("Dr. House S01E01.ita.3.srt"),
         ] {

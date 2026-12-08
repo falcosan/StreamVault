@@ -42,8 +42,45 @@ jobs:
           fi
           echo "pending=true" >>"$GITHUB_OUTPUT"
 
+  test:
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            features: desktop deploy tv
+          - os: windows-latest
+            features: desktop deploy
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Test
+        shell: bash
+        env:
+          FEATURES: ${{ matrix.features }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          for features in $FEATURES; do
+            cargo test --locked --no-default-features --features "$features"
+          done
+          javac -d "$RUNNER_TEMP/java" resources/tv/android/Redirects.java resources/tv/android/RedirectsTest.java
+          java -cp "$RUNNER_TEMP/java" local.streamvault.RedirectsTest
+
+      - name: Compile the Android TV activity
+        if: runner.os == 'macOS'
+        run: |
+          constant() { sed -n "s/^const $1: &str = \"\(.*\)\";$/\1/p" src/deploy/tv/android.rs; }
+          api="$(constant API)"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null
+          "$sdkmanager" "platforms;android-$api" >/dev/null
+          javac --release "$(constant JAVA_RELEASE)" -classpath "$ANDROID_HOME/platforms/android-$api/android.jar" \
+            -d "$RUNNER_TEMP/activity" resources/tv/android/MainActivity.java resources/tv/android/Redirects.java
+
   tv:
-    needs: release
+    needs: [release, test]
     if: needs.release.outputs.pending == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -52,11 +89,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust and dx
+        env:
+          DX_SHA256: 4363e4ed2a3f1eb7f4d38d2d59aed59ce43271c44c16b425e92c89a64761fbe7
         run: |
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           dx="$(sed -n '/^name = "dioxus"$/{n;s/^version = "\(.*\)"$/\1/p;}' Cargo.lock)"
-          curl -fsSL --retry 5 "https://github.com/DioxusLabs/dioxus/releases/download/v$dx/dx-x86_64-unknown-linux-gnu.tar.gz" |
-            tar xz -C "$HOME/.cargo/bin" dx
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/dx.tar.gz" "https://github.com/DioxusLabs/dioxus/releases/download/v$dx/dx-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$DX_SHA256  $RUNNER_TEMP/dx.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/dx.tar.gz" -C "$HOME/.cargo/bin" dx
 
       - name: Build the web bundle
         run: dx build --release --platform web --debug-symbols false
@@ -72,7 +112,7 @@ jobs:
         run: gh release upload "${{ needs.release.outputs.tag }}" target/release/tv/* --clobber
 
   windows:
-    needs: release
+    needs: [release, test]
     if: needs.release.outputs.pending == 'true'
     runs-on: windows-latest
     steps:
@@ -96,7 +136,7 @@ jobs:
         run: gh release upload "${{ needs.release.outputs.tag }}" StreamVault-windows-x64.exe StreamVault-install-windows-x64.exe --clobber
 
   macos:
-    needs: release
+    needs: [release, test]
     if: needs.release.outputs.pending == 'true'
     runs-on: macos-latest
     steps:

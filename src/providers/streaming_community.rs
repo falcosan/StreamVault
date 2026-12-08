@@ -6,8 +6,7 @@ use crate::i18n::Lang;
 use async_trait::async_trait;
 use dioxus::logger::tracing::warn;
 use futures::future::join_all;
-use regex::Regex;
-use scraper::{Html, Selector};
+use regex::{Captures, Regex};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -174,7 +173,7 @@ impl StreamingCommunity {
                 })
             })
             .collect();
-        episodes.sort_by_key(|e| e.number);
+        episodes.sort_by_key(Episode::sequence);
         episodes
     }
 
@@ -230,27 +229,52 @@ fn slider_requests(genres: &[String]) -> impl Iterator<Item = Value> + '_ {
 }
 
 fn data_page(html: &str) -> ProviderResult<Value> {
-    static APP: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("div#app[data-page]").unwrap());
-    let doc = Html::parse_document(html);
-    let data = doc
-        .select(&APP)
-        .next()
-        .and_then(|app| app.attr("data-page"))
+    static DATA_PAGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\sdata-page=(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    let data = DATA_PAGE
+        .captures(html)
+        .and_then(|found| found.get(1).or(found.get(2)))
         .ok_or_else(|| ProviderError::Parse("No data-page JSON found".into()))?;
-    Ok(serde_json::from_str(data)?)
+    Ok(serde_json::from_str(&unescape(data.as_str()))?)
 }
 
 fn iframe_src(html: &str) -> Option<String> {
-    static IFRAME: LazyLock<Selector> = LazyLock::new(|| Selector::parse("iframe").unwrap());
-    static IFRAME_TAG: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"<iframe[^>]+src=['"]([^'"]+)['"]"#).unwrap());
-    let doc = Html::parse_document(html);
-    doc.select(&IFRAME)
-        .next()
-        .and_then(|iframe| iframe.attr("src").or(iframe.attr("data-src")))
-        .map(String::from)
-        .or_else(|| IFRAME_TAG.captures(html).map(|c| c[1].to_owned()))
+    static IFRAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<iframe\s[^>]*>").unwrap());
+    static SRC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\ssrc=['"]([^'"]+)['"]"#).unwrap());
+    static DATA_SRC: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\sdata-src=['"]([^'"]+)['"]"#).unwrap());
+    IFRAME.find_iter(html).find_map(|tag| {
+        [&SRC, &DATA_SRC]
+            .into_iter()
+            .find_map(|attribute| attribute.captures(tag.as_str()))
+            .map(|found| unescape(&found[1]))
+    })
+}
+
+fn unescape(text: &str) -> String {
+    static ENTITY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|(quot|apos|lt|gt|amp));").unwrap()
+    });
+    ENTITY
+        .replace_all(text, |found: &Captures| {
+            let decoded = match (found.get(1), found.get(2), found.get(3)) {
+                (Some(decimal), ..) => decimal.as_str().parse().ok().and_then(char::from_u32),
+                (_, Some(hex), _) => u32::from_str_radix(hex.as_str(), 16)
+                    .ok()
+                    .and_then(char::from_u32),
+                (.., Some(name)) => match name.as_str() {
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    _ => Some('&'),
+                },
+                _ => None,
+            };
+            decoded.map_or_else(|| found[0].to_owned(), String::from)
+        })
+        .into_owned()
 }
 
 #[async_trait(?Send)]
@@ -611,6 +635,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_episode_is_asked_for_by_its_own_id() {
+        let (base, requests) = serve(&[(200, "")]).await;
+        let provider = StreamingCommunity { base, ..provider() };
+        let entry = MediaEntry {
+            id: 5,
+            ..Default::default()
+        };
+        let episode = Episode {
+            id: 11,
+            ..Episode::numbered(1, "")
+        };
+        assert!(
+            provider
+                .stream(&entry, Some(1), Some(&episode))
+                .await
+                .is_err()
+        );
+        assert!(
+            requests.lock().unwrap()[0]
+                .starts_with("GET /it/iframe/5?episode_id=11&next_episode=1 ")
+        );
+    }
+
+    #[tokio::test]
     async fn details_come_in_the_interface_language_and_keep_the_provider() {
         let (base, requests) = serve(&[(
             200,
@@ -651,6 +699,13 @@ mod tests {
     fn data_page_reads_app_attribute() {
         let html = r#"<div id="app" data-page="{&quot;version&quot;:&quot;v1&quot;}"></div>"#;
         assert_eq!(data_page(html).unwrap()["version"], "v1");
+        let escaped = r#"<div id="app" data-page="{&quot;t&quot;:&quot;Tom &amp;amp; Jerry&#39;s &lt;b&gt;&quot;}"></div>"#;
+        assert_eq!(data_page(escaped).unwrap()["t"], "Tom &amp; Jerry's <b>");
+        let apostrophes = r#"<div id="app" data-page="{&quot;t&quot;:&quot;L&#039;amica &#x27;geniale&apos; &#xD800;&quot;}"></div>"#;
+        assert_eq!(
+            data_page(apostrophes).unwrap()["t"],
+            "L'amica 'geniale' &#xD800;"
+        );
         assert!(data_page("<div id=\"app\"></div>").is_err());
     }
 
@@ -680,6 +735,11 @@ mod tests {
         assert_eq!(
             iframe_src(r#"<iframe data-src="https://b"></iframe>"#).as_deref(),
             Some("https://b")
+        );
+        assert_eq!(
+            iframe_src("<iframe\n  data-src=\"https://b\"\n  src=\"https://a?x=1&amp;y=2\"\n>")
+                .as_deref(),
+            Some("https://a?x=1&y=2")
         );
         assert_eq!(
             iframe_src(r#"<script>w('<iframe width="1" src="https://c">')</script>"#).as_deref(),

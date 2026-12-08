@@ -1,6 +1,6 @@
 [package]
 name = "streamvault"
-version = "1.3.1"
+version = "1.3.2"
 edition = "2024"
 build = "src/build.rs"
 
@@ -13,14 +13,12 @@ app = [
   "dep:futures",
   "dep:regex",
   "dep:reqwest",
-  "dep:scraper",
   "dep:sys-locale",
   "dep:unicode-normalization",
   "dep:uuid",
   "dep:web-time",
   "reqwest/json",
   "reqwest/query",
-  "reqwest/form",
   "tokio/sync",
 ]
 desktop = [
@@ -29,9 +27,10 @@ desktop = [
   "dep:dioxus-desktop",
   "dep:dirs",
   "dep:embed-resource",
-  "dep:image",
+  "dep:percent-encoding",
   "dep:windows-sys",
   "reqwest/default-tls",
+  "reqwest/form",
   "uuid/serde",
   "tokio/rt",
   "tokio/fs",
@@ -55,9 +54,9 @@ deploy = [
   "dep:getrandom",
   "dep:if-addrs",
   "dep:p12-keystore",
+  "dep:percent-encoding",
   "dep:reqwest",
   "dep:rsa",
-  "dep:uuid",
   "dep:x509-cert",
   "dep:zip",
   "reqwest/native-tls",
@@ -72,7 +71,7 @@ deploy = [
 
 [dependencies]
 dirs = { version = "7", optional = true }
-if-addrs = { version = "0.15", optional = true }
+if-addrs = { version = "0.16", optional = true }
 base64 = { version = "0.23", optional = true }
 p12-keystore = { version = "0.4", optional = true }
 getrandom = { version = "0.4", features = ["sys_rng"], optional = true }
@@ -85,11 +84,10 @@ zip = { version = "9", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ], optional = true }
 regex = { version = "1", optional = true }
-scraper = { version = "0.29", default-features = false, optional = true }
 sys-locale = { version = "0.3", optional = true }
 serde_json = "1"
 async-trait = { version = "0.1", optional = true }
-percent-encoding = "2"
+percent-encoding = { version = "2", optional = true }
 unicode-normalization = { version = "0.1.26", optional = true }
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4"], optional = true }
@@ -137,10 +135,6 @@ windows-sys = { version = "0.101", features = [
 
 [build-dependencies]
 embed-resource = { version = "3", optional = true }
-image = { version = "0.25", default-features = false, features = [
-  "ico",
-  "png",
-], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "net", "io-util", "test-util"] }

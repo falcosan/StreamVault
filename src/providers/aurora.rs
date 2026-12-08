@@ -214,7 +214,7 @@ impl Provider for Aurora {
             .filter(|v| v.season == season)
             .map(|v| v.episode)
             .collect();
-        episodes.sort_by_key(|e| e.number);
+        episodes.sort_by_key(Episode::sequence);
         Ok(episodes)
     }
 

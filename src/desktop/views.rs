@@ -1,6 +1,6 @@
 use super::download::{Download, Status};
 use super::{play_download, reveal};
-use crate::app::{AppState, Screen};
+use crate::app::{AppState, CSS, Screen, use_document_lang};
 use crate::gui::poster::card_background;
 use crate::gui::{BackButton, CLOSE_ICON, PLAY_ICON, UPDATE_ICON};
 use crate::i18n::{Text, text};
@@ -13,9 +13,37 @@ const DOWNLOAD_ICON: &str = include_str!("../../assets/img/vector/download.svg")
 const CHECK_ICON: &str = include_str!("../../assets/img/vector/check.svg");
 
 #[component]
+pub fn AlreadyOpen() -> Element {
+    use_document_lang();
+    use_future(|| async {
+        if let Some(lang) = super::load_language().await {
+            lang.select();
+        }
+    });
+    rsx! {
+        style { dangerous_inner_html: CSS }
+        div { class: "app",
+            div { class: "center-msg", role: "status",
+                span { class: "empty-msg", "{text().desktop.other_window}" }
+            }
+        }
+    }
+}
+
+#[component]
 pub fn EntryActions(entry: MediaEntry, season: Option<u32>, episode: Option<Episode>) -> Element {
     let app = use_context::<AppState>();
-    let status = app.device.status(&entry, season, episode.as_ref());
+    let on_disk = use_memo(use_reactive(
+        (&entry, &season, &episode),
+        move |(entry, season, episode)| app.device.on_disk(&entry, season, episode.as_ref()),
+    ));
+    let recorded = use_memo(use_reactive(
+        (&entry, &season, &episode),
+        move |(entry, season, episode)| app.device.status(&entry, season, episode.as_ref()),
+    ));
+    let status = recorded();
+    let unrecorded = if status.is_none() { on_disk() } else { None };
+    let status = status.or_else(|| unrecorded.as_ref().map(|_| Status::Completed));
     let progress = status.as_ref().map_or(0, percent);
     let state = status.as_ref().map_or("", phase);
     let t = &text().desktop;
@@ -35,11 +63,12 @@ pub fn EntryActions(entry: MediaEntry, season: Option<u32>, episode: Option<Epis
         Some(_) => (t.show_this)(number),
     };
     let compact = episode.is_some();
-    let onclick = move |_| match &status {
-        None | Some(Status::Failed(_)) => {
+    let onclick = move |_| match (&status, &unrecorded) {
+        (None | Some(Status::Failed(_)), _) => {
             app.device.download(app, &entry, season, episode.as_ref())
         }
-        Some(_) => app.navigate(Screen::Downloads),
+        (_, Some(file)) => reveal(app, file.clone()),
+        _ => app.navigate(Screen::Downloads),
     };
     let icon = match glyph {
         Some(svg) => rsx! { span { class: "dl-glyph", dangerous_inner_html: svg } },

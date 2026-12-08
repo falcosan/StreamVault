@@ -1,6 +1,6 @@
 use super::os;
 use super::widget::Signer;
-use crate::deploy::{Session, create, parent, read, remove, replace_dir, say, write};
+use crate::deploy::{Session, create, parent, read, remove, replace_dir, say, secret, write};
 use crate::folders;
 use getrandom::SysRng;
 use p12_keystore::{
@@ -76,22 +76,24 @@ impl Certificate {
     }
 
     pub fn load(&self) -> Result<Option<Signers>, String> {
-        let stores = [
-            std::fs::read(self.dir.join("author.p12")),
-            std::fs::read(self.dir.join("distributor.p12")),
-        ];
-        let (Ok(password), [Ok(author), Ok(distributor)]) =
-            (read(&self.dir.join("password")), stores)
-        else {
-            return Ok(None);
+        let store = |name: &str| {
+            let path = self.dir.join(name);
+            std::fs::read(&path)
+                .map_err(|e| (e.kind(), format!("Cannot read {}: {e}", path.display())))
         };
-        let unlock = |store: &[u8]| {
-            signer(store, &password)
-                .map_err(|e| format!("{e} Delete {} to make a new one.", self.dir.display()))
+        let author = match store("author.p12") {
+            Err((std::io::ErrorKind::NotFound, _)) => return Ok(None),
+            author => author.map_err(|(_, e)| e),
+        };
+        let password = read(&self.dir.join("password"));
+        let unlock = |store: Result<Vec<u8>, String>| {
+            store
+                .and_then(|store| signer(&store, password.as_ref().map_err(Clone::clone)?))
+                .map_err(|e| format!("{e}\n  Delete {} to make a new one.", self.dir.display()))
         };
         Ok(Some(Signers {
-            author: unlock(&author)?,
-            distributor: unlock(&distributor)?,
+            author: unlock(author)?,
+            distributor: unlock(store("distributor.p12").map_err(|(_, e)| e))?,
         }))
     }
 
@@ -119,10 +121,7 @@ impl Certificate {
             token: &token,
             user: &user,
         };
-        let author_key = match previous {
-            Some(signers) => signers.author.key().clone(),
-            None => generate()?,
-        };
+        let author_key = author_key(previous)?;
         let author = samsung
             .issue("authors", &request(&author_key, "StreamVault", None)?, &[])
             .await?;
@@ -135,7 +134,7 @@ impl Certificate {
                 &DISTRIBUTION,
             )
             .await?;
-        let password = uuid::Uuid::new_v4().simple().to_string();
+        let password = secret()?;
         let author = [der(&author)?, der(AUTHOR_CA)?];
         let distributor = [der(&distributor)?, der(DISTRIBUTOR_CA)?];
         let files = [
@@ -171,6 +170,10 @@ fn adopt(legacy: &Path, name: &str, dir: &Path) -> Result<(), String> {
         remove(legacy);
     }
     Ok(())
+}
+
+fn author_key(previous: Option<&Signers>) -> Result<RsaPrivateKey, String> {
+    previous.map_or_else(generate, |signers| Ok(signers.author.key().clone()))
 }
 
 fn generate() -> Result<RsaPrivateKey, String> {
@@ -440,6 +443,25 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_certificate_folder_stops_the_install_and_stays() {
+        let dir = scratch_dir("certificate_incomplete");
+        let certificate = Certificate {
+            duid: "7XCI".to_owned(),
+            dir: dir.clone(),
+        };
+        assert!(matches!(certificate.load(), Ok(None)));
+        write(&dir.join("author.p12"), "").unwrap();
+        write(&dir.join("distributor.p12"), "").unwrap();
+        let error = certificate.load().err().unwrap();
+        assert!(
+            error.contains("password") && error.contains("Delete"),
+            "{error}"
+        );
+        assert!(dir.join("author.p12").exists());
+        remove(&dir);
+    }
+
+    #[test]
     fn a_certificate_made_by_an_earlier_version_moves_to_the_hidden_folder() {
         let home = scratch_dir("certificate_adopt");
         let (legacy, dir) = (home.join(LEGACY), home.join("StreamVault/tv/tizen/7XCI"));
@@ -532,6 +554,18 @@ mod tests {
         let loaded = signer(&written, "secret").unwrap();
         assert_eq!((&loaded.chain[..], loaded.key()), (&chain[..], &*KEY));
         assert!(signer(&written, "wrong").is_err());
+    }
+
+    #[test]
+    fn a_renewed_certificate_keeps_the_author_key() {
+        let chain = [issued_by(AUTHOR_CA), der(AUTHOR_CA).unwrap()];
+        let author = signer(&store(&KEY, &chain, "secret").unwrap(), "secret").unwrap();
+        let distributor = signer(&store(&KEY, &chain, "secret").unwrap(), "secret").unwrap();
+        let previous = Signers {
+            author,
+            distributor,
+        };
+        assert_eq!(author_key(Some(&previous)).unwrap(), *KEY);
     }
 
     #[test]

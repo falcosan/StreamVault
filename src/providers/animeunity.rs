@@ -1,16 +1,18 @@
 use super::{
-    Episode, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult, StreamUrl,
-    fetch_json, fetch_text, fetch_vixcloud, items, non_blank, send, uint, year,
+    Episode, EpisodeOrder, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult,
+    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, numbering, send, uint,
+    year,
 };
 use async_trait::async_trait;
+use dioxus::logger::tracing::warn;
+use futures::future::try_join_all;
 use percent_encoding::percent_decode_str;
 use reqwest::RequestBuilder;
 use reqwest::header::{COOKIE, HeaderMap, ORIGIN, REFERER, SET_COOKIE};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
-use web_time::Instant;
 
 const AUTH_TTL: Duration = Duration::from_secs(300);
 const EPISODE_PAGE: u32 = 120;
@@ -123,8 +125,7 @@ fn page_ranges(total: u32) -> impl Iterator<Item = (u32, u32)> {
         .map(move |start| (start, start.saturating_add(EPISODE_PAGE - 1).min(total)))
 }
 
-fn parse_episode(position: u32, ep: &Value) -> Option<Episode> {
-    let (number, part) = number(&ep["number"]).unwrap_or((position, None));
+fn parse_episode((number, part): EpisodeOrder, ep: &Value) -> Option<Episode> {
     Some(Episode {
         id: ep["id"].as_u64()?,
         number,
@@ -179,9 +180,20 @@ impl Provider for AnimeUnity {
                     })),
             )
             .await?;
-        let results = tokio::try_join!(fetch_json(live), fetch_json(archive))?;
+        let found = match tokio::join!(fetch_json(live), fetch_json(archive)) {
+            (Err(e), Err(_)) => return Err(e),
+            (live, archive) => [("live", live), ("archive", archive)],
+        };
+        let found: Vec<Value> = found
+            .into_iter()
+            .filter_map(|(source, result)| {
+                result
+                    .inspect_err(|e| warn!("AnimeUnity {source} search failed: {e}"))
+                    .ok()
+            })
+            .collect();
         let mut seen = HashSet::new();
-        Ok([results.0, results.1]
+        Ok(found
             .iter()
             .flat_map(|r| items(&r["records"]))
             .filter_map(parse_record)
@@ -200,28 +212,30 @@ impl Provider for AnimeUnity {
             .await?;
         let total = uint(&fetch_json(info).await?["episodes_count"])
             .ok_or_else(|| ProviderError::Parse("No episodes_count".into()))?;
-        let mut pages = Vec::new();
-        for (start, end) in page_ranges(total).take(MAX_EPISODE_PAGES) {
-            let request = self
-                .authed(
-                    self.client
-                        .get(format!("{}/info_api/{id}/1", self.base))
-                        .query(&[("start_range", start), ("end_range", end)]),
-                )
-                .await?;
-            let page = fetch_json(request).await?;
-            if items(&page["episodes"]).next().is_none() {
-                break;
-            }
-            pages.push(page);
-        }
-        let mut episodes: Vec<Episode> = pages
+        let pages = try_join_all(page_ranges(total).take(MAX_EPISODE_PAGES).map(
+            |(start, end)| async move {
+                let request = self
+                    .authed(
+                        self.client
+                            .get(format!("{}/info_api/{id}/1", self.base))
+                            .query(&[("start_range", start), ("end_range", end)]),
+                    )
+                    .await?;
+                fetch_json(request).await
+            },
+        ))
+        .await?;
+        let listed: Vec<&Value> = pages
             .iter()
             .flat_map(|page| items(&page["episodes"]))
-            .zip(1u32..)
-            .filter_map(|(ep, position)| parse_episode(position, ep))
             .collect();
-        episodes.sort_by_key(Episode::order);
+        let orders = numbering(listed.iter().map(|ep| number(&ep["number"])).collect());
+        let mut episodes: Vec<Episode> = listed
+            .into_iter()
+            .zip(orders)
+            .filter_map(|(ep, order)| parse_episode(order, ep))
+            .collect();
+        episodes.sort_by_key(Episode::sequence);
         Ok(episodes)
     }
 
@@ -272,11 +286,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn episodes_are_read_page_by_page_until_one_comes_back_empty() {
+    async fn every_page_of_episodes_is_asked_for_at_once() {
         let (base, requests) = serve(&[
             (200, r#"{"episodes_count":361}"#),
-            (200, r#"{"episodes":[{"id":10,"number":"1"}]}"#),
-            (200, r#"{"episodes":[{"id":11,"number":"OVA"}]}"#),
+            (200, r#"{"episodes":[{"id":10,"number":"2"}]}"#),
+            (200, r#"{"episodes":[{"id":11,"number":"1"}]}"#),
+            (200, r#"{"episodes":[{"id":12,"number":"3"}]}"#),
             (200, r#"{"episodes":[]}"#),
         ])
         .await;
@@ -285,10 +300,42 @@ mod tests {
             .await
             .unwrap();
         let listed: Vec<_> = episodes.iter().map(|e| (e.id, e.number)).collect();
-        assert_eq!(listed, [(10, 1), (11, 2)]);
+        assert_eq!(listed, [(11, 1), (10, 2), (12, 3)]);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        assert!(requests[2].contains("start_range=121&end_range=240"));
+        for range in [
+            "1&end_range=120",
+            "121&end_range=240",
+            "241&end_range=360",
+            "361&end_range=361",
+        ] {
+            let range = format!("start_range={range}");
+            assert_eq!(requests.iter().filter(|r| r.contains(&range)).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_episode_number_does_not_take_a_real_one() {
+        let (base, _) = serve(&[
+            (200, r#"{"episodes_count":3}"#),
+            (200, r#"{"episodes":[{"id":10,"number":"1"},{"id":11,"number":"OVA"},{"id":12,"number":"2"}]}"#),
+        ])
+        .await;
+        let episodes = signed_in(base)
+            .episodes(&MediaEntry::default(), 1)
+            .await
+            .unwrap();
+        let listed: Vec<_> = episodes.iter().map(|e| (e.id, e.number)).collect();
+        assert_eq!(listed, [(10, 1), (12, 2), (11, 3)]);
+    }
+
+    #[tokio::test]
+    async fn a_search_keeps_what_one_source_found_when_the_other_fails() {
+        const FOUND: &str = r#"{"records":[{"id":7,"title":"Naruto"}]}"#;
+        let (base, _) = serve(&[(404, ""), (200, FOUND)]).await;
+        let entries = signed_in(base).search("naruto").await.unwrap();
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [7]);
+        let (base, _) = serve(&[(404, ""), (404, "")]).await;
+        assert!(signed_in(base).search("naruto").await.is_err());
     }
 
     #[tokio::test]
@@ -389,7 +436,7 @@ mod tests {
     #[test]
     fn parse_episode_handles_numeric_formats_and_missing_names() {
         let ep = parse_episode(
-            1,
+            (12, Some(50)),
             &json!({ "id": 5, "number": "12.5", "title": null, "title_it": "Dodici" }),
         )
         .unwrap();
@@ -397,11 +444,9 @@ mod tests {
             (ep.id, ep.number, ep.part, ep.name.as_str()),
             (5, 12, Some(50), "Dodici")
         );
-        let whole = parse_episode(2, &json!({ "id": 7, "number": "12" })).unwrap();
-        assert_eq!((whole.number, whole.part), (12, None));
-        let ep = parse_episode(4, &json!({ "id": 6, "number": "OVA" })).unwrap();
+        let ep = parse_episode((4, None), &json!({ "id": 6, "number": "OVA" })).unwrap();
         assert_eq!((ep.number, ep.name.as_str()), (4, ""));
-        assert!(parse_episode(1, &json!({ "number": 1 })).is_none());
+        assert!(parse_episode((1, None), &json!({ "number": 1 })).is_none());
     }
 
     #[test]

@@ -1,8 +1,19 @@
 pub const RELEASES: &str = "https://github.com/falcosan/StreamVault/releases";
+#[cfg(feature = "desktop")]
+const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(feature = "desktop")]
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(STALLED)
+        .read_timeout(STALLED)
+        .build()
+        .map_err(|e| e.to_string())
+}
 
 #[cfg(feature = "desktop")]
 pub async fn latest(releases: &str) -> Result<String, String> {
-    let release = reqwest::Client::new()
+    let release = client()?
         .head(format!("{releases}/latest"))
         .send()
         .await
@@ -15,7 +26,9 @@ pub async fn latest(releases: &str) -> Result<String, String> {
 
 #[cfg(feature = "desktop")]
 pub async fn download(releases: &str, name: &str, to: &std::path::Path) -> Result<(), String> {
-    let file = reqwest::get(format!("{releases}/latest/download/{name}"))
+    let file = client()?
+        .get(format!("{releases}/latest/download/{name}"))
+        .send()
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|e| e.to_string())?
@@ -65,6 +78,17 @@ mod tests {
             requests.lock().unwrap()[1].starts_with("GET /latest/download/StreamVault-install ")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_page_that_stops_answering_gives_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held = tokio::spawn(async move { listener.accept().await });
+        let started = tokio::time::Instant::now();
+        assert!(latest(&url).await.is_err());
+        assert_eq!(started.elapsed(), STALLED);
+        held.abort();
     }
 
     #[test]

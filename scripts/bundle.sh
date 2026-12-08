@@ -17,6 +17,7 @@ tv() {
   wasm=("$public"/assets/*.wasm)
   [[ -n "$version" && -n "$shell" && -n "$entry" && -f "$public/assets/$entry" && ${#wasm[@]} == 1 && -f "${wasm[0]}" ]] ||
     die "$public is not a StreamVault web build."
+  grep -qF "/./assets/${wasm[0]##*/}" "$public/assets/$entry" || die "$entry does not load ${wasm[0]##*/}."
 
   mkdir -p "$out"
   cp "$public/index.html" "$out/index.html"

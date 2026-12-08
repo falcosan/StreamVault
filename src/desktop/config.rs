@@ -13,7 +13,7 @@ pub const PREFS_FILE: &str = "player_prefs.json";
 pub const REPLICA_FILE: &str = "sync_replica.json";
 pub const DOWNLOADS_FILE: &str = "downloads.json";
 pub const LANGUAGE_FILE: &str = "language.json";
-pub const DOWNLOADS_LOCK: &str = "downloads.lock";
+pub const APP_LOCK: &str = "app.lock";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,16 +102,13 @@ impl Default for RequestsConfig {
 
 impl AppConfig {
     pub fn load() -> Self {
-        let path = config_dir().join("config.json");
-        match read_json(&path) {
+        Self::load_from(&config_dir().join("config.json"))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match read_json(path) {
             Ok(config) => Self::checked(config),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let config = Self::default();
-                if let Err(e) = write_json(&path, &config) {
-                    warn!("config write error: {e}");
-                }
-                config
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
                 warn!("config read error, using defaults: {e}");
                 Self::default()
@@ -168,7 +165,15 @@ fn migrate_file(from: &Path, to: &Path) {
     if to.exists() || !from.is_file() {
         return;
     }
-    if let Err(e) = replace_file(to, |tmp| fs::copy(from, tmp).map(drop)) {
+    let copy = |tmp: &Path| {
+        fs::copy(from, tmp)?;
+        let modified = fs::metadata(from)?.modified()?;
+        fs::File::options()
+            .write(true)
+            .open(tmp)?
+            .set_modified(modified)
+    };
+    if let Err(e) = replace_file(to, copy) {
         warn!("state migration error: {e}");
     }
 }
@@ -284,6 +289,18 @@ mod tests {
         assert_eq!(loaded.download.thread_count, 8);
         assert!(!path.with_extension("tmp").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_or_is_missing_is_never_written() {
+        let dir = scratch_dir("config_load");
+        let (broken, missing) = (dir.join("broken.json"), dir.join("missing.json"));
+        fs::write(&broken, "{").unwrap();
+        AppConfig::load_from(&broken);
+        assert_eq!(fs::read_to_string(&broken).unwrap(), "{");
+        AppConfig::load_from(&missing);
+        assert!(!missing.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

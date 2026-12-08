@@ -1,5 +1,4 @@
-use crate::deploy::{Session, VERSION, copy, remove, say};
-use std::path::Path;
+use crate::deploy::{Session, VERSION, copy, replace_dir, say, write};
 use tokio::process::Command;
 
 pub const APP: &str = "StreamVault-windows-x64.exe";
@@ -24,14 +23,16 @@ pub async fn install(session: &Session) -> Result<(), String> {
         .ok_or("Windows has no local app data folder.")?
         .join(r"Programs\StreamVault");
     let exe = app.join(EXE);
+    let bin = app.join("bin");
     let built = super::app(session).await?;
-    let tools = super::tools(session).await?;
-    replace(&built, &exe)?;
-    for tool in tools {
-        replace(
-            &tool,
-            &app.join("bin").join(tool.file_name().unwrap_or_default()),
-        )?;
+    let tools = super::tools(session, &bin).await?;
+    replace_dir(&exe, |staged| copy(&built, staged))?;
+    for (tool, pinned) in tools {
+        let installed = bin.join(tool.file_name().unwrap_or_default());
+        if tool != installed {
+            replace_dir(&installed, |staged| copy(&tool, staged))?;
+        }
+        write(&super::stamp(&installed), pinned)?;
     }
     let shortcut = dirs::data_dir()
         .ok_or("Windows has no app data folder.")?
@@ -103,35 +104,6 @@ fn installed(query: &str) -> bool {
         .any(|version| !version.is_empty() && version != "0.0.0.0")
 }
 
-fn replace(file: &Path, path: &Path) -> Result<(), String> {
-    let staged = path.with_added_extension("new");
-    copy(file, &staged)?;
-    swap(&staged, path)
-}
-
-fn swap(staged: &Path, path: &Path) -> Result<(), String> {
-    let old = path.with_added_extension("old");
-    if path.exists() {
-        std::fs::rename(path, &old)
-            .map_err(|e| format!("Cannot move {} aside: {e}", path.display()))?;
-    }
-    std::fs::rename(staged, path).map_err(|e| {
-        let failed = format!(
-            "Cannot move {} to {}: {e}",
-            staged.display(),
-            path.display()
-        );
-        match std::fs::rename(&old, path) {
-            Err(e) if old.exists() => {
-                format!("{failed}; the old version stays at {}: {e}", old.display())
-            }
-            _ => failed,
-        }
-    })?;
-    remove(&old);
-    Ok(())
-}
-
 fn quote(text: impl std::fmt::Display) -> String {
     let text = text.to_string();
     let doubled = text.chars().fold(String::new(), |mut quoted, c| {
@@ -163,22 +135,14 @@ mod tests {
         let dir = scratch_dir("replace");
         let (new, path) = (dir.join("new.exe"), dir.join(r"app\StreamVault.exe"));
         std::fs::write(&new, "new").unwrap();
-        replace(&new, &path).unwrap();
+        replace_dir(&path, |staged| copy(&new, staged)).unwrap();
         std::fs::write(&path, "old").unwrap();
-        replace(&new, &path).unwrap();
+        std::fs::write(path.with_added_extension("old"), "left by 1.3.1").unwrap();
+        replace_dir(&path, |staged| copy(&new, staged)).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
-        assert!(!dir.join(r"app\StreamVault.exe.old").exists());
-        assert!(!dir.join(r"app\StreamVault.exe.new").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_file_that_cannot_take_its_place_leaves_the_old_one() {
-        let dir = scratch_dir("swap");
-        let path = dir.join("StreamVault.exe");
-        std::fs::write(&path, "old").unwrap();
-        assert!(swap(&dir.join("missing.new"), &path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        let left = std::fs::read_dir(dir.join("app")).unwrap().flatten();
+        let left: Vec<_> = left.map(|entry| entry.file_name()).collect();
+        assert_eq!(left, ["StreamVault.exe"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

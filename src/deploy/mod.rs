@@ -5,7 +5,7 @@ use crate::release::RELEASES;
 use rsa::sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::env::consts::EXE_SUFFIX;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -30,8 +30,9 @@ pub async fn main() -> ExitCode {
         }
     };
     let result = tokio::select! {
+        biased;
         result = deploy => result,
-        Ok(()) = tokio::signal::ctrl_c() => Err("Stopped.".to_owned()),
+        () = stopped() => Err("Stopped.".to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,6 +106,35 @@ fn tidy(program: &Path, args: &[&str]) {
     }
 }
 
+#[cfg(unix)]
+async fn stopped() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut interrupt), Ok(mut hangup), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = hangup.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(windows)]
+async fn stopped() {
+    use tokio::signal::windows::{ctrl_c, ctrl_close};
+    let (Ok(mut interrupt), Ok(mut close)) = (ctrl_c(), ctrl_close()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = close.recv() => {}
+    }
+}
+
 fn remove(path: &Path) {
     let removed = if path.is_dir() {
         fs::remove_dir_all(path)
@@ -174,11 +204,53 @@ fn create(dir: &Path) -> Result<(), String> {
 
 fn replace_dir(dir: &Path, fill: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
     let staged = dir.with_extension("new");
+    let old = dir.with_added_extension(format!("old{}", std::process::id()));
+    let rename = |from: &Path, to: &Path| {
+        fs::rename(from, to)
+            .map_err(|e| format!("Cannot move {} to {}: {e}", from.display(), to.display()))
+    };
     remove(&staged);
     fill(&staged).inspect_err(|_| remove(&staged))?;
-    remove(dir);
-    fs::rename(&staged, dir)
-        .map_err(|e| format!("Cannot move {} to {}: {e}", staged.display(), dir.display()))
+    remove_old(dir);
+    if dir.exists() {
+        rename(dir, &old).inspect_err(|_| remove(&staged))?;
+    }
+    if let Err(error) = rename(&staged, dir) {
+        remove(&staged);
+        if old.exists() {
+            rename(&old, dir)?;
+        }
+        return Err(error);
+    }
+    remove(&old);
+    Ok(())
+}
+
+fn remove_old(dir: &Path) {
+    let old = dir.with_added_extension("old");
+    let (Some(parent), Some(old)) = (dir.parent(), old.file_name()) else {
+        return;
+    };
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .strip_prefix(old.as_encoded_bytes())
+            .is_some_and(|id| id.iter().all(u8::is_ascii_digit))
+        {
+            remove(&entry.path());
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn secret() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(hex(&bytes))
 }
 
 fn sha256(file: &Path) -> Result<String, String> {
@@ -191,11 +263,7 @@ fn sha256(file: &Path) -> Result<String, String> {
             .read(&mut buffer)
             .map_err(|e| format!("Cannot read {}: {e}", file.display()))?;
         if read == 0 {
-            return Ok(hasher
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect());
+            return Ok(hex(&hasher.finalize()));
         }
         hasher.update(&buffer[..read]);
     }
@@ -226,10 +294,12 @@ struct Session {
     lan: reqwest::Client,
     log: PathBuf,
     cleanup: RefCell<Vec<Box<dyn FnOnce()>>>,
+    _running: File,
 }
 
 impl Session {
     fn new(device: &str) -> Result<Self, String> {
+        let running = only_one(&std::env::temp_dir().join(format!("streamvault-{device}.lock")))?;
         let source = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
         let scratch = std::env::temp_dir().join(format!("streamvault-{device}"));
         let out = source.as_ref().map_or_else(
@@ -237,10 +307,9 @@ impl Session {
             |root| root.join("target").join(device),
         );
         let log = std::env::temp_dir().join(format!("streamvault-{device}.log"));
-        for dir in [&scratch, &out] {
-            remove(dir);
-            create(dir)?;
-        }
+        remove(&out);
+        remove(&scratch);
+        create(&scratch)?;
         File::create(&log).map_err(|e| format!("Cannot write {}: {e}", log.display()))?;
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -259,6 +328,7 @@ impl Session {
             http,
             lan,
             cleanup: RefCell::default(),
+            _running: running,
         })
     }
 
@@ -277,10 +347,6 @@ impl Session {
             .await
             .map_err(|e| format!("Cannot run {}: {e}", describe(command)))?;
         self.check(command, status.success())
-    }
-
-    async fn output(&self, command: &mut Command) -> Result<String, String> {
-        self.feed(command, "").await
     }
 
     async fn feed(&self, command: &mut Command, input: &str) -> Result<String, String> {
@@ -318,6 +384,21 @@ impl Session {
         Err(format!("Cannot download {url}: {failure}"))
     }
 
+    async fn download_pinned(
+        &self,
+        url: &str,
+        name: &str,
+        pinned: &str,
+    ) -> Result<PathBuf, String> {
+        let file = self.download(url, name).await?;
+        if sha256(&file)? != pinned {
+            return Err(format!(
+                "{url} is not the file this installer was built for."
+            ));
+        }
+        Ok(file)
+    }
+
     async fn fetch(&self, url: &str, path: &Path) -> Result<(), String> {
         parent(path)?;
         let mut response = self
@@ -338,10 +419,11 @@ impl Session {
 
     async fn target_dir(&self, root: &Path) -> Result<PathBuf, String> {
         let metadata = self
-            .output(
+            .feed(
                 Command::new("cargo")
                     .args(["metadata", "--format-version", "1", "--no-deps"])
                     .current_dir(root),
+                "",
             )
             .await?;
         target_directory(&metadata)
@@ -391,6 +473,20 @@ impl Session {
     }
 }
 
+fn only_one(path: &Path) -> Result<File, String> {
+    let lock = File::create(path).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => {
+            say("Another StreamVault installer is running: waiting for it to finish…");
+            lock.lock()
+                .map(|()| lock)
+                .map_err(|e| format!("Cannot lock {}: {e}", path.display()))
+        }
+        Err(TryLockError::Error(e)) => Err(format!("Cannot lock {}: {e}", path.display())),
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         for undo in self.cleanup.take().into_iter().rev() {
@@ -404,6 +500,7 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use crate::check::scratch_dir;
+    use std::rc::Rc;
 
     #[test]
     fn a_file_is_removed_like_a_folder() {
@@ -438,6 +535,22 @@ mod tests {
     }
 
     #[test]
+    fn a_second_installer_waits_for_the_first_and_makes_only_what_it_uses() {
+        let first = Session::new("deploy_lock").unwrap();
+        assert!(first.scratch.is_dir() && !first.out.exists());
+        let (started, done) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let session = Session::new("deploy_lock").unwrap();
+            started.send(()).unwrap();
+            session.log.clone()
+        });
+        assert!(done.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(first);
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        remove(&second.join().unwrap());
+    }
+
+    #[test]
     fn a_log_with_foreign_bytes_still_shows_its_tail() {
         let session = Session::new("deploy_log").unwrap();
         fs::write(&session.log, b"caf\xe9 stopped\n").unwrap();
@@ -448,10 +561,33 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_runs_newest_first_while_the_scratch_folder_is_still_there() {
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let session = Session::new("deploy_cleanup").unwrap();
+        for name in ["adb", "server"] {
+            let (ran, scratch) = (ran.clone(), session.scratch.clone());
+            session.on_exit(move || ran.borrow_mut().push((name, scratch.is_dir())));
+        }
+        let scratch = session.scratch.clone();
+        drop(session);
+        assert_eq!(*ran.borrow(), [("server", true), ("adb", true)]);
+        assert!(!scratch.exists());
+    }
+
+    #[test]
     fn a_folder_is_replaced_only_once_its_new_copy_is_complete() {
         let home = scratch_dir("deploy_replace");
         let dir = home.join("StreamVault.app");
         write(&dir.join("old"), "old").unwrap();
+        let left = [
+            dir.with_added_extension("old"),
+            dir.with_added_extension("old42"),
+        ];
+        for left in &left {
+            write(&left.join("kept"), "a running copy").unwrap();
+        }
+        let mine = dir.with_added_extension("older");
+        write(&mine.join("kept"), "the person's own").unwrap();
         let failed = replace_dir(&dir, |staged| {
             write(&staged.join("new"), "new")?;
             Err("disk full".to_owned())
@@ -459,9 +595,15 @@ mod tests {
         assert!(failed.is_err());
         assert!(!dir.with_extension("new").exists());
         assert_eq!(read(&dir.join("old")).unwrap(), "old");
+        assert!(replace_dir(&dir, |_| Ok(())).is_err());
+        assert_eq!(read(&dir.join("old")).unwrap(), "old");
         replace_dir(&dir, |staged| write(&staged.join("new"), "new")).unwrap();
         assert_eq!(read(&dir.join("new")).unwrap(), "new");
         assert!(!dir.join("old").exists() && !dir.with_extension("new").exists());
+        let names = fs::read_dir(&home).unwrap().flatten();
+        let mut names: Vec<_> = names.map(|entry| entry.file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["StreamVault.app", "StreamVault.app.older"]);
         remove(&home);
     }
 

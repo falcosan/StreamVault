@@ -45,7 +45,9 @@ pub fn installer(file: &Path) -> std::io::Result<Command> {
 }
 
 pub fn relaunch() -> std::process::Command {
-    std::process::Command::new(std::env::current_exe().unwrap_or_default())
+    let mut relaunch = std::process::Command::new(std::env::current_exe().unwrap_or_default());
+    relaunch.arg(super::RELAUNCHED);
+    relaunch
 }
 
 fn open_cast() {
@@ -84,7 +86,10 @@ mod tests {
     fn the_updated_app_starts_from_the_same_executable() {
         let relaunch = relaunch();
         assert_eq!(relaunch.get_program(), std::env::current_exe().unwrap());
-        assert_eq!(relaunch.get_args().count(), 0);
+        assert_eq!(
+            relaunch.get_args().collect::<Vec<_>>(),
+            [crate::desktop::RELAUNCHED]
+        );
     }
 
     #[test]

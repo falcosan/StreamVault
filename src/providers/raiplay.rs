@@ -1,6 +1,6 @@
 use super::{
-    Episode, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult, StreamUrl,
-    fetch_json, find_saved, items, non_blank, stable_hash, year,
+    Details, Episode, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult,
+    StreamUrl, fetch_json, find_saved, items, non_blank, numbering, stable_hash, year,
 };
 use async_trait::async_trait;
 use dioxus::logger::tracing::warn;
@@ -36,12 +36,8 @@ impl RaiPlay {
         season: u32,
     ) -> ProviderResult<Vec<(Episode, String)>> {
         let sets = self.sets(entry).await?;
-        let (block, set) = season
-            .checked_sub(1)
-            .and_then(|i| sets.get(i as usize))
+        let url = episodes_url(&entry.slug, &sets, season)
             .ok_or_else(|| ProviderError::Parse("Season mapping not found".into()))?;
-        let path = entry.slug.trim_start_matches('/').trim_end_matches(".json");
-        let url = format!("{BASE}/{path}/{block}/{set}/episodes.json");
         Ok(parse_cards(
             &entry.slug,
             &fetch_json(self.client.get(url)).await?,
@@ -110,6 +106,16 @@ fn enriched(entry: MediaEntry, info: &Value) -> MediaEntry {
     }
 }
 
+fn details_of(entry: MediaEntry, program: &Value) -> Details {
+    let entry = enriched(entry, &program["program_info"]);
+    let seasons = if entry.is_movie() {
+        Vec::new()
+    } else {
+        (1..).take(parse_sets(program).len()).collect()
+    };
+    Details { entry, seasons }
+}
+
 fn parse_card(v: &Value) -> Option<MediaEntry> {
     let slug = v["path_id"].as_str()?.to_owned();
     let name = v["titolo"].as_str().filter(|t| !t.is_empty())?.to_owned();
@@ -155,17 +161,21 @@ fn parse_cards(slug: &str, json: &Value) -> Vec<(Episode, String)> {
     } else {
         items(&json["cards"]).collect()
     };
+    let orders = numbering(
+        cards
+            .iter()
+            .map(|card| Some((card["episode"].as_str()?.parse().ok()?, None)))
+            .collect(),
+    );
     cards
         .into_iter()
-        .zip(1u32..)
-        .map(|(card, position)| {
+        .zip(orders)
+        .filter_map(|(card, (number, _))| {
             let text = |keys: &[&str]| keys.iter().find_map(|k| card[k].as_str());
-            let link = text(&["weblink", "url"]).unwrap_or_default();
+            let link = text(&["weblink", "url"]).filter(|link| !link.is_empty())?;
             let episode = Episode {
                 id: stable_hash(&format!("{slug}{link}")),
-                number: text(&["episode"])
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(position),
+                number,
                 part: None,
                 name: text(&["episode_title", "name", "toptitle"])
                     .unwrap_or_default()
@@ -180,14 +190,19 @@ fn parse_cards(slug: &str, json: &Value) -> Vec<(Episode, String)> {
                     .map(absolute),
                 description: text(&["description"]).and_then(non_blank),
             };
-            (episode, link.to_owned())
+            Some((episode, link.to_owned()))
         })
         .collect()
 }
 
+fn episodes_url(slug: &str, sets: &[(String, String)], season: u32) -> Option<String> {
+    let (block, set) = sets.get(usize::try_from(season.checked_sub(1)?).ok()?)?;
+    let path = slug.trim_start_matches('/').trim_end_matches(".json");
+    Some(format!("{BASE}/{path}/{block}/{set}/episodes.json"))
+}
+
 fn page_of(cards: Vec<(Episode, String)>, wanted: &Episode) -> Option<String> {
-    let playable = cards.into_iter().filter(|(_, link)| !link.is_empty());
-    find_saved(playable, |(episode, _)| episode, wanted).map(|(_, link)| absolute(&link))
+    find_saved(cards, |(episode, _)| episode, wanted).map(|(_, link)| absolute(&link))
 }
 
 fn program_url(slug: &str) -> String {
@@ -233,8 +248,12 @@ impl Provider for RaiPlay {
     }
 
     async fn seasons(&self, entry: &MediaEntry) -> ProviderResult<Vec<u32>> {
-        let sets = self.sets(entry).await?;
-        Ok((1..).take(sets.len()).collect())
+        Ok(self.details(entry).await?.seasons)
+    }
+
+    async fn details(&self, entry: &MediaEntry) -> ProviderResult<Details> {
+        let program = fetch_json(self.client.get(program_url(&entry.slug))).await?;
+        Ok(details_of(entry.clone(), &program))
     }
 
     async fn episodes(&self, entry: &MediaEntry, season: u32) -> ProviderResult<Vec<Episode>> {
@@ -244,7 +263,7 @@ impl Provider for RaiPlay {
             .into_iter()
             .map(|(episode, _)| episode)
             .collect();
-        episodes.sort_by_key(|e| e.number);
+        episodes.sort_by_key(Episode::sequence);
         Ok(episodes)
     }
 
@@ -322,6 +341,29 @@ mod tests {
     }
 
     #[test]
+    fn the_programme_page_decides_film_or_series_even_after_a_failed_search() {
+        let block = |id: &str| {
+            json!({ "type": "RaiPlay Multimedia Block", "name": "Episodi",
+            "id": "b1", "sets": [{ "id": id, "episode_size": { "number": 3 } }] })
+        };
+        let program = |layout: &str| {
+            json!({ "program_info": { "layout": layout },
+            "blocks": [block("s1"), block("s2")] })
+        };
+        let searched = MediaEntry::default();
+        let film = details_of(searched.clone(), &program("single"));
+        assert_eq!(
+            (film.entry.media_type, film.seasons),
+            (MediaType::Movie, vec![])
+        );
+        let series = details_of(searched, &program("multi"));
+        assert_eq!(
+            (series.entry.media_type, series.seasons),
+            (MediaType::Series, vec![1, 2])
+        );
+    }
+
+    #[test]
     fn parse_sets_skips_extras_and_empty_sets() {
         let json = json!({ "blocks": [
             { "type": "RaiPlay Multimedia Block", "name": "Episodi", "id": "b1", "sets": [
@@ -362,13 +404,13 @@ mod tests {
         );
         assert_eq!(first.description.as_deref(), Some("Montalbano indaga."));
         assert_eq!(link, "/video/a.html");
-        assert_eq!((cards[1].0.number, cards[1].0.duration), (2, Some(12)));
+        assert_eq!((cards[1].0.number, cards[1].0.duration), (5, Some(12)));
         assert_eq!(cards[1].1, "https://x/b.html");
     }
 
     #[test]
     fn empty_image_fields_do_not_hide_the_next_one() {
-        let json = json!({ "cards": [{ "images":
+        let json = json!({ "cards": [{ "weblink": "/v.html", "images":
             { "landscape": "", "portrait_logo": "", "portrait": "/img/p.jpg" } }] });
         assert_eq!(
             parse_cards("/p", &json)[0].0.image_url.as_deref(),
@@ -377,11 +419,39 @@ mod tests {
     }
 
     #[test]
-    fn parse_cards_reads_flat_cards() {
-        let cards = parse_cards("/p", &json!({ "cards": [{ "toptitle": "Top" }] }));
-        assert_eq!(cards[0].0.name, "Top");
-        assert_eq!(cards[0].0.number, 1);
-        assert_eq!(cards[0].1, "");
+    fn parse_cards_reads_flat_cards_and_drops_those_without_a_page() {
+        let cards = parse_cards(
+            "/p",
+            &json!({ "cards": [
+                { "toptitle": "Top", "url": "/v.html" },
+                { "name": "Soon" },
+                { "name": "Later", "weblink": "" }
+            ]}),
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(
+            (
+                cards[0].0.name.as_str(),
+                cards[0].0.number,
+                cards[0].1.as_str()
+            ),
+            ("Top", 1, "/v.html")
+        );
+    }
+
+    #[test]
+    fn a_season_is_the_set_at_its_place() {
+        let sets = [("b1", "s1"), ("b1", "s2")].map(|(b, s)| (b.to_owned(), s.to_owned()));
+        let url = |season| episodes_url("/programmi/x.json", &sets, season);
+        assert_eq!(
+            url(2).as_deref(),
+            Some("https://www.raiplay.it/programmi/x/b1/s2/episodes.json")
+        );
+        assert_eq!(
+            url(1).as_deref(),
+            Some("https://www.raiplay.it/programmi/x/b1/s1/episodes.json")
+        );
+        assert_eq!((url(0), url(3)), (None, None));
     }
 
     #[test]

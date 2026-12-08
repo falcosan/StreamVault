@@ -1,6 +1,6 @@
-use super::{ICON, between, bundle, os};
+use super::{ICON, between, bundle, confirmed, os};
 use crate::deploy::{
-    Session, VERSION, ask, attempt, binary, create, parent, say, tidy, wait_until, write,
+    Session, VERSION, ask, attempt, binary, create, parent, say, secret, tidy, wait_until, write,
 };
 use crate::settings::SyncConfig;
 use std::env::consts::ARCH;
@@ -17,25 +17,33 @@ const JAVA_RELEASE: &str = "17";
 const DEBUG_PASSWORD: &str = "android";
 const WEBVIEW_MIN: u32 = 96;
 const CMDLINE_TOOLS: &str = "15641748";
+const JDK: &str = "jdk-21.0.13.1%2B2";
+const OTHER_KEY: &str = "INSTALL_FAILED_UPDATE_INCOMPATIBLE";
+const REINSTALL: &str = "The StreamVault on the TV was signed by another computer. Reinstall it? That clears what it saved on the TV; with sync on, synced titles come back. [y/N]";
 const LICENSES: usize = 20;
 const WEBVIEW: &str = "Current WebView package (name, version): (";
 const MANIFEST: &str = include_str!("../../../resources/tv/android/AndroidManifest.xml");
 const ACTIVITY: &str = include_str!("../../../resources/tv/android/MainActivity.java");
+const REDIRECTS: &str = include_str!("../../../resources/tv/android/Redirects.java");
 const BANNER: &str = include_str!("../../../resources/tv/android/banner.xml");
 const READY: &str = "On the TV: enable Developer options (tap Build 7 times in About), turn on USB, network or wireless debugging (Fire TV: ADB debugging), and allow this computer when asked.";
 
-pub async fn attached(session: &Session) -> Vec<(String, String)> {
+pub async fn attached(session: &Session, wanted: Option<&str>) -> Vec<(String, String)> {
     let adb = adb_in(&user_sdk());
     let Ok(output) = Command::new(&adb).args(["devices", "-l"]).output().await else {
         return Vec::new();
     };
+    stop_if_started(session, adb, &output);
+    devices(&String::from_utf8_lossy(&output.stdout), wanted)
+}
+
+fn stop_if_started(session: &Session, adb: PathBuf, output: &std::process::Output) {
     if String::from_utf8_lossy(&output.stderr).contains("daemon started successfully") {
         session.on_exit(move || tidy(&adb, &["kill-server"]));
     }
-    devices(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn devices(list: &str) -> Vec<(String, String)> {
+fn devices(list: &str, wanted: Option<&str>) -> Vec<(String, String)> {
     list.lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -43,7 +51,11 @@ fn devices(list: &str) -> Vec<(String, String)> {
             let model = fields
                 .clone()
                 .find_map(|field| field.strip_prefix("model:"));
-            (fields.next()? == "device" && !serial.contains(':'))
+            let listed = match wanted {
+                Some(wanted) => serial == wanted,
+                None => !serial.contains(':') && !serial.contains("._adb-tls-"),
+            };
+            (listed && matches!(fields.next()?, "device" | "unauthorized"))
                 .then(|| (serial.to_owned(), model.unwrap_or(serial).to_owned()))
         })
         .collect()
@@ -91,18 +103,61 @@ pub async fn deploy(
         jdk: &jdk,
         public: &public,
     }
-    .build(package, sync)
+    .build(package)
     .await?;
-    session
-        .run(sdk.adb().args(["-s", &serial, "install", "-r"]).arg(&apk))
-        .await?;
-    let activity = format!("{package}/.MainActivity");
+    install(session, &sdk, &serial, package, &apk, ask).await?;
+    let settings = session.scratch.join("sync.json");
+    let json = sync.map(serde_json::to_string).transpose();
+    write(
+        &settings,
+        json.map_err(|e| e.to_string())?.unwrap_or_default(),
+    )?;
+    let on_tv = format!("/data/local/tmp/streamvault-{}.json", secret()?);
     session
         .run(
             sdk.adb()
-                .args(["-s", &serial, "shell", "am", "start", "-n", &activity]),
+                .args(["-s", &serial, "push"])
+                .arg(&settings)
+                .arg(&on_tv),
+        )
+        .await?;
+    session
+        .run(
+            sdk.adb()
+                .args(["-s", &serial, "shell", &start(package, &on_tv)]),
         )
         .await
+}
+
+fn start(package: &str, settings: &str) -> String {
+    format!(
+        r#"sync="$(cat {settings})"; rm -f {settings}; am start -n {package}/.Sync --es sync "$sync""#
+    )
+}
+
+async fn install(
+    session: &Session,
+    sdk: &Sdk,
+    serial: &str,
+    package: &str,
+    apk: &Path,
+    ask: impl AsyncFnOnce(&str) -> Option<String>,
+) -> Result<(), String> {
+    let install = || {
+        let mut install = sdk.adb();
+        install.args(["-s", serial, "install", "-r"]).arg(apk);
+        install
+    };
+    let Err(failure) = session.run(&mut install()).await else {
+        return Ok(());
+    };
+    if !failure.contains(OTHER_KEY) || !confirmed(ask(REINSTALL).await.as_deref()) {
+        return Err(failure);
+    }
+    session
+        .run(sdk.adb().args(["-s", serial, "uninstall", package]))
+        .await?;
+    session.run(&mut install()).await
 }
 
 fn user_sdk() -> PathBuf {
@@ -114,7 +169,9 @@ fn adb_in(sdk: &Path) -> PathBuf {
 }
 
 fn version_code(version: &str) -> Option<u32> {
-    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().ok().filter(|&n| n < 100));
     Some(parts.next()?? * 10000 + parts.next()?? * 100 + parts.next()??)
 }
 
@@ -136,12 +193,13 @@ async fn jdk(session: &Session) -> Result<PathBuf, String> {
     }
     say("Installing a Java runtime…");
     let archive = session
-        .download(
+        .download_pinned(
             &format!(
-                "https://api.adoptium.net/v3/binary/latest/21/ga/{}/{ARCH}/jdk/hotspot/normal/eclipse",
+                "https://api.adoptium.net/v3/binary/version/{JDK}/{}/{ARCH}/jdk/hotspot/normal/eclipse",
                 os::JDK_OS
             ),
             &format!("jdk.{}", os::ARCHIVE),
+            os::JDK_SHA256,
         )
         .await?;
     let dir = session.scratch.join("jdk");
@@ -181,7 +239,9 @@ impl Sdk {
             "https://dl.google.com/android/repository/commandlinetools-{}-{CMDLINE_TOOLS}_latest.zip",
             os::ANDROID_OS
         );
-        let archive = session.download(&url, "cmdline-tools.zip").await?;
+        let archive = session
+            .download_pinned(&url, "cmdline-tools.zip", os::CMDLINE_TOOLS_SHA256)
+            .await?;
         let tools = root.join("cmdline-tools");
         session.unpack(&archive, &tools, &[]).await?;
         std::fs::rename(tools.join("cmdline-tools"), tools.join("latest"))
@@ -210,8 +270,9 @@ impl Sdk {
             return Ok(Self { root, adb });
         }
         let adb = adb_in(&root);
-        let server = adb.clone();
-        session.on_exit(move || tidy(&server, &["kill-server"]));
+        if let Ok(output) = Command::new(&adb).arg("start-server").output().await {
+            stop_if_started(session, adb.clone(), &output);
+        }
         Ok(Self { root, adb })
     }
 
@@ -291,17 +352,19 @@ struct Apk<'a> {
 }
 
 impl Apk<'_> {
-    async fn build(&self, package: &str, sync: Option<&SyncConfig>) -> Result<PathBuf, String> {
+    async fn build(&self, package: &str) -> Result<PathBuf, String> {
         let session = self.session;
-        let code = version_code(VERSION)
-            .ok_or_else(|| format!("{VERSION} is not a major.minor.patch version."))?;
+        let code = version_code(VERSION).ok_or_else(|| {
+            format!("{VERSION} is not a major.minor.patch version below 100.100.100.")
+        })?;
         let work = session.out.join("android");
         let platform = android_jar(&self.sdk.root);
-        bundle::stage(self.public, &work.join("assets/www"), sync)?;
+        bundle::stage(self.public, &work.join("assets/www"), None)?;
         write(&work.join("res/drawable-xxxhdpi/icon.png"), ICON)?;
         write(&work.join("res/drawable/banner.xml"), BANNER)?;
         write(&work.join("AndroidManifest.xml"), MANIFEST)?;
         write(&work.join("MainActivity.java"), ACTIVITY)?;
+        write(&work.join("Redirects.java"), REDIRECTS)?;
         let keystore = self.keystore().await?;
         let (unsigned, aligned, apk) = (
             work.join("unsigned.apk"),
@@ -351,7 +414,8 @@ impl Apk<'_> {
                     .arg(&platform)
                     .arg("-d")
                     .arg(&classes)
-                    .arg(work.join("MainActivity.java")),
+                    .arg(work.join("MainActivity.java"))
+                    .arg(work.join("Redirects.java")),
             )
             .await?;
         let mut compiled: Vec<PathBuf> = std::fs::read_dir(classes.join(package.replace('.', "/")))
@@ -444,12 +508,126 @@ impl Apk<'_> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tv_comes_online_by_its_serial_or_at_the_adb_port_of_its_address() {
+        use std::os::unix::fs::PermissionsExt;
+        let session = Session::new("deploy_android_online").unwrap();
+        let (adb, calls) = (session.scratch.join("adb"), session.scratch.join("calls"));
+        let fake = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n[ \"$1 $3\" = '-s get-state' ] || exit 0\ncase \"$2\" in R58M|192.168.1.20:{ADB}) echo device;; esac\n",
+            calls = calls.display()
+        );
+        write(&adb, fake).unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sdk = Sdk {
+            root: session.scratch.clone(),
+            adb,
+        };
+        assert_eq!(sdk.online("R58M").await.as_deref(), Some("R58M"));
+        let network = format!("192.168.1.20:{ADB}");
+        assert_eq!(sdk.online("192.168.1.20").await, Some(network.clone()));
+        assert_eq!(sdk.online("192.168.1.30").await, None);
+        let called = std::fs::read_to_string(&calls).unwrap();
+        assert!(called.contains(&format!("connect {network}\n")));
+        assert!(!called.contains("connect R58M"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_yes_to_another_computers_key_uninstalls_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let session = Session::new("deploy_android_install").unwrap();
+        let (adb, calls) = (session.scratch.join("adb"), session.scratch.join("calls"));
+        let sdk = Sdk {
+            root: session.scratch.clone(),
+            adb: adb.clone(),
+        };
+        let attempt = async |failure: &str, answer: Option<&str>| {
+            let fake = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ngrep -q uninstall '{calls}' && exit 0\necho 'Failure [{failure}]' >&2\nexit 1\n",
+                calls = calls.display()
+            );
+            write(&adb, fake).unwrap();
+            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::deploy::remove(&calls);
+            let asked = std::cell::Cell::new(false);
+            let outcome = install(
+                &session,
+                &sdk,
+                "tv",
+                "app.id",
+                Path::new("app.apk"),
+                async |_: &str| {
+                    asked.set(true);
+                    answer.map(str::to_owned)
+                },
+            )
+            .await;
+            (
+                outcome,
+                asked.get(),
+                std::fs::read_to_string(&calls).unwrap(),
+            )
+        };
+        let install = "-s tv install -r app.apk\n";
+        let (outcome, asked, called) =
+            attempt("INSTALL_FAILED_INSUFFICIENT_STORAGE", Some("y")).await;
+        assert!(
+            outcome
+                .unwrap_err()
+                .contains("INSTALL_FAILED_INSUFFICIENT_STORAGE")
+        );
+        assert!(!asked);
+        assert_eq!(called, install);
+        let (outcome, asked, called) = attempt(OTHER_KEY, None).await;
+        assert!(outcome.unwrap_err().contains(OTHER_KEY));
+        assert!(asked);
+        assert_eq!(called, install);
+        let (outcome, _, called) = attempt(OTHER_KEY, Some("y")).await;
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(
+            called,
+            format!("{install}-s tv uninstall app.id\n{install}")
+        );
+        crate::deploy::remove(&session.out);
+        crate::deploy::remove(&session.log);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_sync_settings_reach_the_app_intact_through_the_tv_shell() {
+        let sync = SyncConfig {
+            enabled: true,
+            endpoint: "https://script.google.com/macros/s/a-b/exec?x=1&y=2".to_owned(),
+            token: "it's $HOME `id` \\ \"x\"".to_owned(),
+        };
+        let settings = crate::check::scratch_dir("android_sync").join("sync.json");
+        for json in [serde_json::to_string(&sync).unwrap(), String::new()] {
+            write(&settings, &json).unwrap();
+            let command = format!(
+                "am() {{ printf '%s\\n' \"$@\"; }}; {}",
+                start("app.id", &settings.to_string_lossy())
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("start\n-n\napp.id/.Sync\n--es\nsync\n{json}\n")
+            );
+            assert!(!settings.exists());
+        }
+    }
+
     #[test]
     fn the_version_code_orders_releases() {
         assert_eq!(version_code("1.1.4"), Some(10104));
         assert_eq!(version_code("2.0.13"), Some(20013));
         assert_eq!(version_code("1.1"), None);
         assert_eq!(version_code("1.x.0"), None);
+        assert_eq!(version_code("1.1.100"), None);
     }
 
     #[test]
@@ -458,14 +636,20 @@ mod tests {
             R58M12345   device usb:1-1 product:sabrina model:Chromecast device:sabrina transport_id:3\n\
             emulator-5554   offline transport_id:1\n\
             192.168.1.20:5555   device product:x model:Shield transport_id:2\n\
-            ZY223   device transport_id:4\n";
+            ZY223   unauthorized usb:1-2 transport_id:4\n\
+            adb-R58M-AbCd._adb-tls-connect._tcp   device product:y model:Sabrina transport_id:5\n";
+        let listed = |wanted| {
+            devices(list, wanted)
+                .into_iter()
+                .map(|(serial, model)| format!("{serial} {model}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(None), ["R58M12345 Chromecast", "ZY223 ZY223"]);
         assert_eq!(
-            devices(list),
-            [
-                ("R58M12345".to_owned(), "Chromecast".to_owned()),
-                ("ZY223".to_owned(), "ZY223".to_owned()),
-            ]
+            listed(Some("192.168.1.20:5555")),
+            ["192.168.1.20:5555 Shield"]
         );
+        assert_eq!(listed(Some("emulator-5554")), Vec::<String>::new());
     }
 
     #[test]

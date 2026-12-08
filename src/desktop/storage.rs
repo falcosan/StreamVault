@@ -1,6 +1,6 @@
 use super::config::{
-    DOWNLOADS_FILE, DOWNLOADS_LOCK, LANGUAGE_FILE, PREFS_FILE, REPLICA_FILE, WATCH_FILE,
-    missing_ok, read_json, state_dir, write_json,
+    APP_LOCK, DOWNLOADS_FILE, LANGUAGE_FILE, PREFS_FILE, REPLICA_FILE, WATCH_FILE, missing_ok,
+    read_json, state_dir, write_json,
 };
 use super::download::Download;
 use crate::folders::sync_file;
@@ -53,8 +53,21 @@ pub fn save_downloads(downloads: &[Download]) {
     save(&state_dir().join(DOWNLOADS_FILE), downloads);
 }
 
-pub async fn claim_downloads() -> bool {
-    claim_soon(&state_dir().join(DOWNLOADS_LOCK)).await
+pub fn claim_app(relaunched: bool) -> bool {
+    let lock = state_dir().join(APP_LOCK);
+    if !relaunched {
+        return claim(&lock);
+    }
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(claim_soon(&lock)),
+        Err(e) => {
+            warn!("{} cannot be claimed: {e}", lock.display());
+            true
+        }
+    }
 }
 
 async fn claim_soon(path: &Path) -> bool {
@@ -132,7 +145,8 @@ fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
     read_json(path).unwrap_or_else(|e| {
         if e.kind() != io::ErrorKind::NotFound {
             warn!("{} read error: {e}", path.display());
-            if let Err(e) = fs::rename(path, path.with_added_extension("unreadable")) {
+            let aside = path.with_added_extension(format!("{}.unreadable", now_ms()));
+            if let Err(e) = fs::rename(path, aside) {
                 warn!("{} cannot be set aside: {e}", path.display());
             }
         }
@@ -204,13 +218,25 @@ mod tests {
     fn an_unreadable_file_is_set_aside_instead_of_overwritten() {
         let dir = scratch_dir("unreadable");
         let path = dir.join(REPLICA_FILE);
-        fs::write(&path, "{ not json").unwrap();
-        assert!(load::<Option<Replica>>(&path).is_none());
-        assert!(!path.exists());
-        assert_eq!(
-            fs::read_to_string(path.with_added_extension("unreadable")).unwrap(),
-            "{ not json"
-        );
+        for text in ["{ not json", "{ still not json"] {
+            fs::write(&path, text).unwrap();
+            assert!(load::<Option<Replica>>(&path).is_none());
+            assert!(!path.exists());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut aside: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "unreadable")
+            })
+            .map(|entry| fs::read_to_string(entry.path()).unwrap())
+            .collect();
+        aside.sort();
+        assert_eq!(aside, ["{ not json", "{ still not json"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -225,18 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_claim_of_the_downloads_succeeds() {
+    fn only_the_first_claim_of_the_app_succeeds() {
         let dir = scratch_dir("claim");
-        let path = dir.join(DOWNLOADS_LOCK);
+        let path = dir.join(APP_LOCK);
         assert!(claim(&path));
         assert!(!claim(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn the_downloads_pass_on_once_the_old_app_has_quit() {
+    async fn the_app_passes_on_once_the_old_one_has_quit() {
         let dir = scratch_dir("claim_handover");
-        let path = dir.join(DOWNLOADS_LOCK);
+        let path = dir.join(APP_LOCK);
         let old_app = fs::File::create(&path).unwrap();
         old_app.try_lock().unwrap();
         let quits = tokio::spawn(async move {
@@ -249,9 +275,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_second_app_stops_asking_for_downloads_it_cannot_get() {
+    async fn a_second_app_stops_asking_for_a_lock_it_cannot_get() {
         let dir = scratch_dir("claim_refused");
-        let path = dir.join(DOWNLOADS_LOCK);
+        let path = dir.join(APP_LOCK);
         assert!(claim(&path));
         let started = tokio::time::Instant::now();
         assert!(!claim_soon(&path).await);
@@ -260,20 +286,20 @@ mod tests {
     }
 
     #[test]
-    fn the_first_app_holds_the_downloads_before_anything_is_saved() {
+    fn the_first_app_holds_the_lock_before_anything_is_saved() {
         let dir = scratch_dir("claim_fresh");
-        let path = dir.join("state").join(DOWNLOADS_LOCK);
+        let path = dir.join("state").join(APP_LOCK);
         assert!(claim(&path));
         assert!(!claim(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn a_lock_that_cannot_be_made_does_not_stop_the_downloads() {
+    fn a_lock_that_cannot_be_made_does_not_stop_the_app() {
         let dir = scratch_dir("claim_impossible");
         let file = dir.join("state");
         fs::write(&file, "").unwrap();
-        assert!(claim(&file.join(DOWNLOADS_LOCK)));
+        assert!(claim(&file.join(APP_LOCK)));
         let _ = fs::remove_dir_all(&dir);
     }
 

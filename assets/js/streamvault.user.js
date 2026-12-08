@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         StreamVault Sync
 // @namespace    https://github.com/falcosan/StreamVault
-// @version      2.1.2
+// @version      2.1.3
 // @description  Continue watching, progress and player preferences synced with StreamVault
 // @include      /^https:\/\/(www\.)?streamingcommunity[^/]*\//
 // @include      /^https:\/\/(www\.)?(vixcloud|vixsrc)[^/]*\//
@@ -12,6 +12,8 @@
 // @connect      script.google.com
 // @connect      script.googleusercontent.com
 // @run-at       document-end
+// @inject-into  content
+// @sandbox      DOM
 // ==/UserScript==
 
 (() => {
@@ -21,7 +23,7 @@
   const TOKEN = "CHANGE_ME";
   const PROVIDER = 0;
   const PROVIDER_NAME = "StreamingCommunity";
-  const PLAYER = /^(www\.)?(vixcloud|vixsrc)/i;
+  const PLAYER = /^(www\.)?(vixcloud|vixsrc)\.[a-z]{2,}$/i;
   const TIMEOUT_MS = 30000;
 
   if (!/^(www\.)?(streamingcommunity|vixcloud|vixsrc)/i.test(location.hostname))
@@ -124,6 +126,7 @@
 
   const store = {
     inflight: null,
+    queued: null,
     ready: null,
     load() {
       try {
@@ -176,7 +179,13 @@
     },
     sync() {
       if (this.inflight) {
-        return this.inflight.catch(() => {}).then(() => this.sync());
+        this.queued ??= this.inflight
+          .catch(() => {})
+          .then(() => {
+            this.queued = null;
+            return this.sync();
+          });
+        return this.queued;
       }
       const before = this.load();
       const sent = Object.values(before.pending).slice(0, MAX_CHANGES);
@@ -184,6 +193,7 @@
         JSON.stringify({
           token: TOKEN,
           device: before.device,
+          id: before.document,
           since: before.since,
           changes: sent,
         }),
@@ -477,9 +487,8 @@
     const props = currentProps();
     const title = props.title || {};
     const episodeId = new URLSearchParams(location.search).get("e");
-    const listed = (props.loadedSeason?.episodes || props.episodes || []).find(
-      (e) => String(e.id) === episodeId,
-    );
+    const episodes = props.loadedSeason?.episodes || props.episodes || [];
+    const listed = episodes.find((e) => String(e.id) === episodeId);
     const episode = props.episode || listed || null;
     const season =
       episode?.season?.number ??
@@ -493,8 +502,7 @@
       null;
     const rawEpisodeId = episode ? episode.id : episodeId;
     const epId = rawEpisodeId != null ? Number(rawEpisodeId) : NaN;
-    const epDuration =
-      episode?.duration != null ? Math.round(Number(episode.duration)) : NaN;
+    const seasons = (title.seasons || []).map((s) => Number(s.number));
     return {
       lang: m[1],
       mediaId: Number(m[2]),
@@ -506,15 +514,14 @@
       year: title.release_date ? String(title.release_date).slice(0, 4) : null,
       score: title.score != null ? String(title.score) : null,
       season: season != null ? Number(season) : null,
-      episode: Number.isFinite(epId)
-        ? {
-            id: Math.round(epId),
-            number: Math.round(Number(episode?.number)) || 0,
-            name: episode?.name || "",
-            duration: Number.isFinite(epDuration) ? epDuration : null,
-            image_url: null,
-          }
-        : null,
+      episode: Number.isFinite(epId) ? episodeOf(epId, episode) : null,
+      next: episode ? nextEpisode(episodes, episode) : null,
+      lastSeason:
+        season != null && seasons.length > 0 && Math.max(...seasons) <= Number(season),
+      laterSeason:
+        season != null
+          ? (seasons.filter((s) => s > Number(season)).sort((a, b) => a - b)[0] ?? null)
+          : null,
     };
   }
 
@@ -530,15 +537,60 @@
     return current;
   }
 
+  function episodeOf(id, episode) {
+    const duration =
+      episode?.duration != null ? Math.round(Number(episode.duration)) : NaN;
+    return {
+      id: Math.round(id),
+      number: Math.round(Number(episode?.number)) || 0,
+      name: episode?.name || "",
+      duration: Number.isFinite(duration) ? duration : null,
+      image_url: null,
+    };
+  }
+
+  function episodeOrder(a, b) {
+    return Number(a.number) - Number(b.number) || Number(a.id) - Number(b.id);
+  }
+
+  function nextEpisode(episodes, current) {
+    const next = episodes
+      .filter((e) => !current || episodeOrder(e, current) > 0)
+      .sort(episodeOrder)[0];
+    return next ? episodeOf(Number(next.id), next) : null;
+  }
+
+  const seasonStarts = {};
+
+  function seasonStart(ctx, season) {
+    const path = `/${ctx.lang}/titles/${ctx.mediaId}-${ctx.slug}/season-${season}`;
+    seasonStarts[path] ??= fetchPage(path)
+      .then((page) => nextEpisode(page?.props?.loadedSeason?.episodes || [], null))
+      .catch(() => {
+        delete seasonStarts[path];
+        return null;
+      });
+    return seasonStarts[path];
+  }
+
   function upsertProgress(ctx, current, duration) {
     const key = watchKey(PROVIDER, ctx.mediaId);
     const existing = store.item(ctx.mediaId);
     if (!existing && !ctx.hasTitle) return Promise.resolve();
     const mediaType = existing ? existing.entry.media_type : ctx.mediaType;
     const finished = duration > 0 && duration - current <= END_MARGIN;
-    if (finished && mediaType === "Movie") {
+    if (finished && (mediaType === "Movie" || (!ctx.next && ctx.lastSeason))) {
       return existing ? store.write(key, null) : Promise.resolve();
     }
+    if (finished && !ctx.next && ctx.laterSeason != null) {
+      const season = ctx.laterSeason;
+      return seasonStart(ctx, season).then(
+        (first) =>
+          first &&
+          upsertProgress({ ...ctx, season, next: first, laterSeason: null }, current, duration),
+      );
+    }
+    if (finished && !ctx.next) return Promise.resolve();
     const item = {
       entry: existing
         ? ctx.imageUrl && !existing.entry.image_url
@@ -558,13 +610,15 @@
             image_url: ctx.imageUrl,
             description: null,
           },
-      current_time: current,
-      duration,
+      current_time: finished ? 0 : current,
+      duration: finished ? 0 : duration,
       season: ctx.season ?? existing?.season ?? null,
-      episode: pickEpisode(
-        ctx.episode,
-        existing && mediaType === "Series" ? existing.episode : null,
-      ),
+      episode: finished
+        ? ctx.next
+        : pickEpisode(
+            ctx.episode,
+            existing && mediaType === "Series" ? existing.episode : null,
+          ),
     };
     return store.write(key, item);
   }
@@ -601,9 +655,12 @@
 
   function removeItem(item, cardEl) {
     cardEl.remove();
-    store
-      .write(watchKey(item.entry.provider, item.entry.id), null)
-      .catch(() => {});
+    const saved = liveWatch(store.load()).find(
+      (r) =>
+        r.value.entry.provider === item.entry.provider &&
+        r.value.entry.id === item.entry.id,
+    );
+    if (saved) store.write(saved.key, null).catch(() => {});
   }
 
   function attachOverlays(cardEl, item) {
@@ -657,7 +714,7 @@
     const poster = fixImageUrl(item.entry.image_url);
     if (poster) {
       tpl.varNames.forEach((n) =>
-        cardEl.style.setProperty(n, `url(${poster})`),
+        cardEl.style.setProperty(n, `url(${JSON.stringify(poster)})`),
       );
     }
     const a = mk(isSc ? "a" : "div", "", tpl.aScope);
@@ -809,7 +866,6 @@
     let ctx = null;
     let pendingTime = null;
     let lastPush = 0;
-    let pushing = false;
 
     const stats = { hello: 0, time: 0, pushOk: 0, pushErr: null };
     let prefsTimer = 0;
@@ -833,25 +889,19 @@
       }
     }
 
-    async function flush(force) {
-      if (!pendingTime || pushing) return;
+    function flush(force) {
+      if (!pendingTime) return;
       const now = Date.now();
       if (!force && now - lastPush < 10000) return;
       lastPush = now;
-      pushing = true;
       const t = pendingTime;
       pendingTime = null;
-      let failed = false;
-      try {
-        await upsertProgress(t.ctx, t.current, t.duration);
-        stats.pushOk++;
-      } catch (err) {
-        failed = true;
-        stats.pushErr = String((err && err.message) || err);
-        pendingTime = pendingTime || t;
-      }
-      pushing = false;
-      if (!failed && pendingTime) flush(true);
+      upsertProgress(t.ctx, t.current, t.duration).then(
+        () => stats.pushOk++,
+        (err) => {
+          stats.pushErr = String((err && err.message) || err);
+        },
+      );
     }
 
     async function sendCtx(target, origin) {
@@ -1100,7 +1150,7 @@
 
   if (window.top !== window.self) {
     runEmbed();
-  } else {
+  } else if (!PLAYER.test(location.hostname)) {
     runParent();
   }
 })();

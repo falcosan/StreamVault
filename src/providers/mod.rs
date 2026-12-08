@@ -1,3 +1,4 @@
+#[cfg(feature = "desktop")]
 mod animeunity;
 mod aurora;
 mod models;
@@ -8,6 +9,7 @@ pub use models::*;
 
 use crate::i18n::Lang;
 use crate::time::sleep;
+#[cfg(feature = "desktop")]
 use animeunity::AnimeUnity;
 use async_trait::async_trait;
 use aurora::Aurora;
@@ -40,7 +42,7 @@ pub enum ProviderError {
     Network(String),
     Parse(String),
     StreamExtraction(String),
-    UnknownProvider(usize),
+    UnknownProvider(String),
 }
 
 impl std::fmt::Display for ProviderError {
@@ -49,7 +51,7 @@ impl std::fmt::Display for ProviderError {
             Self::Network(m) => write!(f, "Network error: {m}"),
             Self::Parse(m) => write!(f, "Parse error: {m}"),
             Self::StreamExtraction(m) => write!(f, "Stream extraction error: {m}"),
-            Self::UnknownProvider(index) => write!(f, "Unknown provider {index}"),
+            Self::UnknownProvider(name) => write!(f, "{name} is not available on this device"),
         }
     }
 }
@@ -115,6 +117,8 @@ impl Providers {
     pub async fn load(timeout: Duration, lang: Lang) -> Self {
         let http = Http::new(timeout);
         let mut domains = domains(&http, DOMAINS_URL).await;
+        #[cfg(not(feature = "desktop"))]
+        domains.remove("animeunity");
         follow_moves(&http, &mut domains).await;
         Self::with(http, &domains, lang)
     }
@@ -136,24 +140,25 @@ impl Providers {
                 "discoverychannelit",
                 "Discovery",
             )),
+            #[cfg(feature = "desktop")]
             Arc::new(AnimeUnity::new(shared, domain(domains, "animeunity"))),
         ];
         Self(list.into())
     }
 
-    pub fn get(&self, index: usize) -> ProviderResult<Arc<dyn Provider>> {
+    pub fn get(&self, entry: &MediaEntry) -> ProviderResult<Arc<dyn Provider>> {
         self.0
-            .get(index)
+            .get(entry.provider)
             .cloned()
-            .ok_or(ProviderError::UnknownProvider(index))
+            .ok_or_else(|| ProviderError::UnknownProvider(entry.provider_name.clone()))
     }
 
-    pub async fn search(&self, query: &str) -> Vec<MediaEntry> {
+    pub async fn search(&self, query: &str) -> ProviderResult<Vec<MediaEntry>> {
         self.gather("search", |p| async move { p.search(query).await })
             .await
     }
 
-    pub async fn catalog(&self) -> Vec<MediaEntry> {
+    pub async fn catalog(&self) -> ProviderResult<Vec<MediaEntry>> {
         self.gather("catalog", |p| async move { p.catalog().await })
             .await
     }
@@ -186,7 +191,7 @@ impl Providers {
         }
     }
 
-    async fn gather<F, Fut>(&self, action: &'static str, call: F) -> Vec<MediaEntry>
+    async fn gather<F, Fut>(&self, action: &'static str, call: F) -> ProviderResult<Vec<MediaEntry>>
     where
         F: Fn(Arc<dyn Provider>) -> Fut,
         Fut: Future<Output = ProviderResult<Vec<MediaEntry>>>,
@@ -195,16 +200,23 @@ impl Providers {
             let name = provider.name();
             let request = call(provider.clone());
             async move {
-                match request.await {
-                    Ok(entries) => tag(index, name, entries).collect(),
-                    Err(e) => {
-                        warn!("{name} {action} failed: {e}");
-                        Vec::new()
-                    }
-                }
+                request
+                    .await
+                    .map(|entries| tag(index, name, entries).collect::<Vec<_>>())
+                    .inspect_err(|e| warn!("{name} {action} failed: {e}"))
             }
         });
-        join_all(requests).await.into_iter().flatten().collect()
+        let (mut found, mut failure) = (Vec::new(), None);
+        for result in join_all(requests).await {
+            match result {
+                Ok(entries) => found.push(entries),
+                Err(e) => failure = Some(e),
+            }
+        }
+        match failure {
+            Some(e) if found.is_empty() => Err(e),
+            _ => Ok(found.concat()),
+        }
     }
 }
 
@@ -547,7 +559,8 @@ mod tests {
                 "DMAX",
                 "FoodNetwork",
                 "Discovery",
-                "AnimeUnity"
+                #[cfg(feature = "desktop")]
+                "AnimeUnity",
             ]
         );
     }
@@ -555,11 +568,16 @@ mod tests {
     #[test]
     fn get_rejects_unknown_index() {
         let providers = Providers(vec![fake("A", vec![])].into());
-        assert_eq!(providers.get(0).unwrap().name(), "A");
-        assert!(matches!(
-            providers.get(1),
-            Err(ProviderError::UnknownProvider(1))
-        ));
+        assert_eq!(providers.get(&entry(7)).unwrap().name(), "A");
+        let missing = MediaEntry {
+            provider: 1,
+            provider_name: "AnimeUnity".into(),
+            ..entry(7)
+        };
+        assert_eq!(
+            providers.get(&missing).err().unwrap().to_string(),
+            "AnimeUnity is not available on this device"
+        );
     }
 
     #[tokio::test]
@@ -571,10 +589,16 @@ mod tests {
             ]
             .into(),
         );
-        let found = providers.search("q").await;
+        let found = providers.search("q").await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key(), (1, 7));
         assert_eq!(found[0].provider_name, "B");
+        let down = Providers(vec![fake("A", vec![failure()]), fake("B", vec![failure()])].into());
+        assert!(matches!(
+            down.search("q").await,
+            Err(ProviderError::Network(_))
+        ));
+        assert_eq!(Providers(Vec::new().into()).catalog().await.unwrap(), []);
     }
 
     #[tokio::test]

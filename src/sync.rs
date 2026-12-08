@@ -42,6 +42,7 @@ struct Record {
 struct Request<'a> {
     token: &'a str,
     device: &'a str,
+    id: Option<&'a str>,
     since: u64,
     changes: &'a [Change],
 }
@@ -90,6 +91,7 @@ impl Replica {
         Request {
             token,
             device: &self.device,
+            id: self.document.as_deref(),
             since: self.since,
             changes,
         }
@@ -835,7 +837,7 @@ mod tests {
                   await web.sync();
                   await web.sync();
                   const restored = store.content.includes("watch:0:1");
-                  store.content = JSON.stringify({{ ...JSON.parse(store.content), seq: 0, entries: {{}} }});
+                  store.content = JSON.stringify({{ ...JSON.parse(store.content), seq: 1000, floor: 1000, entries: {{}} }});
                   await web.sync();
                   const reset = web.watch().length;
                   during = () => web.write("prefs", {{ audio_lang: "newer" }});
@@ -849,6 +851,174 @@ mod tests {
                 result,
                 json!({ "restored": true, "reset": 0, "prefs": "newer", "stored": true })
             );
+        }
+
+        fn userscript(test: &str) -> Value {
+            let part = |from: &str, to: &str| {
+                let (_, rest) = USERSCRIPT.split_once(from).unwrap();
+                format!("{from}{}", rest.split_once(to).unwrap().0)
+            };
+            run_js(&format!(
+                r#"var localStorage = {{
+                  data: {{}},
+                  getItem(key) {{ return this.data[key] ?? null; }},
+                  setItem(key, value) {{ this.data[key] = value; }},
+                }};
+                var crypto = {{ randomUUID: () => "web" }};
+                const TOKEN = "token";
+                const PROVIDER = 0;
+                const PROVIDER_NAME = "StreamingCommunity";
+                let requests = 0;
+                const pages = {{}};
+                const fetchPage = async (path) => {{
+                  if (!(path in pages)) throw new Error(`inertia fetch 404 for ${{path}}`);
+                  return pages[path];
+                }};
+                const http = async () => {{
+                  requests++;
+                  await null;
+                  return {{ ok: true, entries: [], seq: requests }};
+                }};
+                {}
+                {}
+                {}
+                (async () => JSON.stringify(await (async () => {{ {test} }})()))();"#,
+                part("const STORE_KEY", "function mutatePrefs"),
+                part("function pickEpisode", "const CSS = "),
+                part("function removeItem", "function attachOverlays"),
+            ))
+        }
+
+        #[test]
+        fn the_userscript_saves_progress_the_apps_can_read() {
+            let result = userscript(
+                r#"const series = {
+                  lang: "it", mediaId: 5, hasTitle: true, name: "Lupin", slug: "lupin",
+                  mediaType: "Series", imageUrl: null, year: "2021", score: "7.5", season: 2,
+                  episode: { id: 9, number: 3, name: "E3", duration: 45, image_url: null },
+                };
+                await upsertProgress(series, 100, 2700);
+                const movie = { ...series, mediaId: 6, mediaType: "Movie", season: null, episode: null };
+                await upsertProgress(movie, 50, 6000);
+                const started = store.item(6).current_time;
+                await upsertProgress(movie, 6000 - END_MARGIN, 6000);
+                const listed = [{ id: 12, number: 5 }, { id: 11, number: 4, name: "E4", duration: "44.6" }, { id: 8, number: 2 }];
+                const finale = { ...series, mediaId: 7, next: nextEpisode(listed, series.episode) };
+                const twins = [{ id: 4, number: 3 }, { id: 10, number: 3 }, ...listed];
+                const twin = nextEpisode(twins, series.episode).id;
+                await upsertProgress(finale, 2700, 2700);
+                const last = { ...series, mediaId: 8, next: null, lastSeason: true };
+                await upsertProgress(last, 100, 2700);
+                await upsertProgress(last, 2700, 2700);
+                const unknown = { ...series, mediaId: 9, next: null, lastSeason: false, laterSeason: null };
+                await upsertProgress(unknown, 100, 2700);
+                await upsertProgress(unknown, 2700, 2700);
+                const ended = { ...series, mediaId: 10, slug: "dark", next: null, lastSeason: false, laterSeason: 4 };
+                await upsertProgress(ended, 100, 2700);
+                await upsertProgress(ended, 2700, 2700);
+                const offline = store.item(10).current_time;
+                pages["/it/titles/10-dark/season-4"] = { props: { loadedSeason: { episodes: [{ id: 41, number: 2 }, { id: 40, number: 1, name: "Inizio" }] } } };
+                await upsertProgress(ended, 2700, 2700);
+                const entries = store.load().entries;
+                return {
+                  series: store.item(5), started, movie: entries["watch:0:6"].value,
+                  next: store.item(7), last: entries["watch:0:8"].value, unknown: store.item(9).current_time, twin,
+                  offline, ended: store.item(10),
+                };"#,
+            );
+            let series: WatchItem = serde_json::from_value(result["series"].clone()).unwrap();
+            assert_eq!(
+                (series.entry.id, series.entry.name.as_str(), series.season),
+                (5, "Lupin", Some(2))
+            );
+            assert_eq!(series.episode.map(|episode| episode.id), Some(9));
+            assert_eq!((series.current_time, series.duration), (100.0, 2700.0));
+            assert_eq!(result["started"], 50);
+            assert_eq!(result["movie"], Value::Null);
+            let next: WatchItem = serde_json::from_value(result["next"].clone()).unwrap();
+            let episode = next.episode.unwrap();
+            assert_eq!(
+                (episode.id, episode.number, episode.name.as_str()),
+                (11, 4, "E4")
+            );
+            assert_eq!(
+                (next.season, next.current_time, next.duration),
+                (Some(2), 0.0, 0.0)
+            );
+            assert_eq!(result["last"], Value::Null);
+            assert_eq!(result["unknown"], 100);
+            assert_eq!(result["twin"], 10);
+            assert_eq!(result["offline"], 100);
+            let ended: WatchItem = serde_json::from_value(result["ended"].clone()).unwrap();
+            assert_eq!(
+                (
+                    ended.season,
+                    ended.episode.map(|e| (e.id, e.name)),
+                    ended.current_time
+                ),
+                (Some(4), Some((40, "Inizio".to_owned())), 0.0)
+            );
+        }
+
+        #[test]
+        fn the_userscript_keeps_at_most_max_watch_titles() {
+            let result = userscript(
+                r#"let clock = 1000;
+                Date.now = () => clock++;
+                for (let id = 0; id <= MAX_WATCH; id++) {
+                  await store.write(watchKey(0, id), { entry: { id, provider: 0 } });
+                }
+                const records = Object.values(store.load().entries);
+                return {
+                  live: store.watch().length,
+                  removed: records.filter((r) => r.value === null).map((r) => r.key),
+                };"#,
+            );
+            assert_eq!(
+                result,
+                json!({ "live": MAX_WATCH, "removed": ["watch:0:0"] })
+            );
+        }
+
+        #[test]
+        fn the_userscript_removes_a_title_by_the_key_it_was_saved_under() {
+            let result = userscript(
+                r#"const key = "watch:1:9007199254740993";
+                localStorage.setItem(
+                  STORE_KEY,
+                  `{"device":"web","since":0,"pending":{},"entries":{"${key}":{"key":"${key}","at":1,"device":"tv","value":{"entry":{"id":9007199254740993,"provider":1}}}}}`,
+                );
+                removeItem(store.watch()[0], { remove() {} });
+                await store.inflight;
+                const entries = store.load().entries;
+                return { keys: Object.keys(entries), value: entries[key].value };"#,
+            );
+            assert_eq!(
+                result,
+                json!({ "keys": ["watch:1:9007199254740993"], "value": null })
+            );
+        }
+
+        #[test]
+        fn syncs_asked_for_during_a_sync_run_once_after_it() {
+            let result = userscript(
+                r#"await Promise.all([store.sync(), store.sync(), store.sync(), store.sync()]);
+                return requests;"#,
+            );
+            assert_eq!(result, 2);
+        }
+
+        #[test]
+        fn the_userscript_trusts_only_the_player_hosts() {
+            let player = USERSCRIPT
+                .lines()
+                .find(|line| line.trim_start().starts_with("const PLAYER ="))
+                .unwrap();
+            let result = run_js(&format!(
+                r#"{player}
+                JSON.stringify(["vixsrc.to", "www.vixcloud.cc", "vixsrc-x.example", "vixsrc.to.example", "streamingcommunity.to"].map((host) => PLAYER.test(host)));"#
+            ));
+            assert_eq!(result, json!([true, true, false, false, false]));
         }
 
         #[test]
@@ -942,6 +1112,28 @@ mod tests {
             assert_eq!(ids(&tv.watch()), [1]);
             assert_eq!(ids(&mac.watch()), [1]);
             assert!(server.content.contains("watch:0:1"));
+        }
+
+        #[test]
+        fn a_document_restored_from_its_history_keeps_the_newer_progress() {
+            let mut server = Server::new(Value::Null);
+            let (mut tv, mut mac) = (Replica::new("tv"), Replica::new("mac"));
+            mac.record_watch(&[item(1, 10.0)], 1_000);
+            server.sync(&mut mac);
+            server.sync(&mut tv);
+            let earlier = server.content.clone();
+            mac.record_watch(&[item(2, 20.0), item(1, 50.0)], 2_000);
+            server.sync(&mut mac);
+            server.sync(&mut tv);
+            server.content = earlier;
+            for _ in 0..2 {
+                server.sync(&mut tv);
+                server.sync(&mut mac);
+            }
+            assert_eq!(tv.watch(), mac.watch());
+            assert_eq!(ids(&tv.watch()), [2, 1]);
+            assert_eq!(tv.watch()[1].current_time, 50.0);
+            assert!(!tv.is_dirty() && !mac.is_dirty());
         }
 
         #[test]
