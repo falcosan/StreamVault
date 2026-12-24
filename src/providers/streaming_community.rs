@@ -228,7 +228,7 @@ fn slider_requests(genres: &[String]) -> impl Iterator<Item = Value> + '_ {
     })
 }
 
-fn data_page(html: &str) -> ProviderResult<Value> {
+pub(super) fn data_page(html: &str) -> ProviderResult<Value> {
     static DATA_PAGE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"\sdata-page=(?:"([^"]*)"|'([^']*)')"#).unwrap());
     let data = DATA_PAGE

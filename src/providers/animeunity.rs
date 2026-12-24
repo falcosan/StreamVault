@@ -1,158 +1,90 @@
+use super::streaming_community::data_page;
 use super::{
     Episode, EpisodeOrder, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult,
-    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, numbering, send, uint,
-    year,
+    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, uint,
 };
 use async_trait::async_trait;
-use dioxus::logger::tracing::warn;
 use futures::future::try_join_all;
-use percent_encoding::percent_decode_str;
-use reqwest::RequestBuilder;
-use reqwest::header::{COOKIE, HeaderMap, ORIGIN, REFERER, SET_COOKIE};
-use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use serde_json::Value;
+use std::collections::BTreeSet;
 
-const AUTH_TTL: Duration = Duration::from_secs(300);
-const EPISODE_PAGE: u32 = 120;
-const MAX_EPISODE_PAGES: usize = 100;
-
-#[derive(Clone)]
-struct Auth {
-    cookie: String,
-    xsrf: String,
-}
-
-impl Auth {
-    fn new(headers: &HeaderMap) -> ProviderResult<Self> {
-        let xsrf = cookie(headers, "XSRF-TOKEN")
-            .filter(|x| !x.is_empty())
-            .ok_or_else(|| ProviderError::Parse("Failed to get XSRF token".into()))?;
-        let session = cookie(headers, "animeunity_session").unwrap_or_default();
-        Ok(Self {
-            cookie: format!("XSRF-TOKEN={xsrf}; animeunity_session={session}"),
-            xsrf: percent_decode_str(xsrf).decode_utf8_lossy().into_owned(),
-        })
-    }
-}
+const DUBBED_IDS: u64 = 1 << 32;
+const MAX_EPISODE_TABS: usize = 100;
 
 pub struct AnimeUnity {
     client: Http,
     base: String,
-    auth: Mutex<Option<(Auth, Instant)>>,
 }
 
 impl AnimeUnity {
     pub fn new(client: Http, base: String) -> Self {
-        Self {
-            client,
-            base,
-            auth: Mutex::new(None),
-        }
-    }
-
-    async fn auth(&self) -> ProviderResult<Auth> {
-        let mut cached = self.auth.lock().await;
-        if let Some((auth, at)) = cached.as_ref()
-            && at.elapsed() < AUTH_TTL
-        {
-            return Ok(auth.clone());
-        }
-        let response = send(self.client.get(&self.base)).await?;
-        let auth = Auth::new(response.headers())?;
-        *cached = Some((auth.clone(), Instant::now()));
-        Ok(auth)
-    }
-
-    async fn authed(&self, request: RequestBuilder) -> ProviderResult<RequestBuilder> {
-        let auth = self.auth().await?;
-        Ok(request
-            .header(COOKIE, auth.cookie)
-            .header("x-xsrf-token", auth.xsrf)
-            .header(ORIGIN, &self.base)
-            .header(REFERER, format!("{}/", self.base)))
+        Self { client, base }
     }
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let value = headers
-        .get_all(SET_COOKIE)
-        .iter()
-        .rev()
-        .find_map(|h| h.to_str().ok()?.strip_prefix(name)?.strip_prefix('='))?;
-    Some(value.split_once(';').map_or(value, |(value, _)| value))
+fn is_dubbed(version: &Value) -> bool {
+    version["language"] == "ita"
 }
 
-fn parse_record(record: &Value) -> Option<MediaEntry> {
-    let id = record["id"].as_u64()?;
-    let titles =
-        ["title_eng", "title", "title_it"].map(|k| record[k].as_str().filter(|t| !t.is_empty()));
-    let name = titles.into_iter().flatten().next()?.to_owned();
+fn parse_versions(record: &Value) -> impl Iterator<Item = MediaEntry> + '_ {
+    let versions: BTreeSet<bool> = items(&record["variants"]).map(is_dubbed).collect();
+    let both = versions.len() == 2;
+    versions.into_iter().filter_map(move |dubbed| {
+        let mut entry = parse_version(record, dubbed)?;
+        if dubbed && both {
+            entry.id += DUBBED_IDS;
+        }
+        Some(entry)
+    })
+}
+
+fn parse_version(record: &Value, dubbed: bool) -> Option<MediaEntry> {
+    let id = u64::from(uint(&record["id"])?);
+    let title = record["title"].as_str().and_then(non_blank)?;
+    let image = |kind: &str| record["images"][kind].as_str().and_then(non_blank);
     Some(MediaEntry {
         id,
         slug: record["slug"].as_str().unwrap_or_default().to_owned(),
-        language: "ja".into(),
-        media_type: match record["type"].as_str() {
-            Some("Movie" | "Film") => MediaType::Movie,
-            _ => MediaType::Series,
+        language: if dubbed { "it" } else { "ja" }.into(),
+        media_type: if record["type"] == "movie" {
+            MediaType::Movie
+        } else {
+            MediaType::Series
         },
-        alternative_names: titles
-            .into_iter()
-            .flatten()
-            .filter(|t| *t != name)
-            .map(String::from)
+        alternative_names: ["title_ja", "title_it"]
+            .iter()
+            .filter_map(|k| record[k].as_str().and_then(non_blank))
+            .filter(|name| *name != title)
             .collect(),
-        year: record["date"].as_str().and_then(year),
-        score: record["score"]
-            .as_str()
-            .map(String::from)
-            .or_else(|| record["score"].as_f64().map(|s| s.to_string())),
-        image_url: record["imageurl"].as_str().map(String::from),
-        backdrop_url: record["cover"]
-            .as_str()
-            .filter(|c| !c.is_empty())
-            .map(String::from),
+        year: uint(&record["year"]).map(|year| year.to_string()),
+        score: record["score"].as_str().map(String::from),
+        image_url: image("poster"),
+        backdrop_url: image("banner").or_else(|| image("cover")),
         description: record["plot"].as_str().and_then(non_blank),
-        name,
+        name: if dubbed {
+            format!("{title} (ITA)")
+        } else {
+            title
+        },
         ..Default::default()
     })
 }
 
-fn page_ranges(total: u32) -> impl Iterator<Item = (u32, u32)> {
-    (1..=total)
-        .step_by(EPISODE_PAGE as usize)
-        .map(move |start| (start, start.saturating_add(EPISODE_PAGE - 1).min(total)))
-}
-
-fn parse_episode((number, part): EpisodeOrder, ep: &Value) -> Option<Episode> {
-    Some(Episode {
-        id: ep["id"].as_u64()?,
-        number,
-        part,
-        name: ["title", "title_it"]
-            .iter()
-            .find_map(|k| ep[k].as_str().filter(|t| !t.is_empty()))
-            .unwrap_or_default()
-            .to_owned(),
-        duration: None,
-        image_url: ep["imageurl"].as_str().map(String::from),
-        description: None,
-    })
-}
-
-fn number(value: &Value) -> Option<(u32, Option<u8>)> {
-    let text = match value {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.trim().to_owned(),
-        _ => return None,
+fn later_tabs(tab: &Value) -> ProviderResult<impl Iterator<Item = u32> + use<>> {
+    let field = |key: &str| {
+        uint(&tab[key]).ok_or_else(|| ProviderError::Parse(format!("No {key} of episodes")))
     };
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let hundredths = format!("{fraction:0<2}")
-        .get(..2)
-        .and_then(|digits| digits.parse::<u8>().ok())
-        .filter(|&hundredths| hundredths > 0);
-    Some((whole.parse().ok()?, hundredths))
+    let (first, size, total) = (field("offset")?, field("tab_size")?, field("total")?);
+    Ok((first..first.saturating_add(total))
+        .step_by(size.max(1) as usize)
+        .skip(1)
+        .take(MAX_EPISODE_TABS))
+}
+
+fn order(start: &Value) -> Option<EpisodeOrder> {
+    let hundredths = (start.as_f64()? * 100.0).round() as u32;
+    let part = (hundredths % 100) as u8;
+    Some((hundredths / 100, (part > 0).then_some(part)))
 }
 
 #[async_trait(?Send)]
@@ -162,43 +94,15 @@ impl Provider for AnimeUnity {
     }
 
     async fn search(&self, query: &str) -> ProviderResult<Vec<MediaEntry>> {
-        let live = self
-            .authed(
-                self.client
-                    .post(format!("{}/livesearch", self.base))
-                    .form(&[("title", query)]),
-            )
-            .await?;
-        let archive = self
-            .authed(
-                self.client
-                    .post(format!("{}/archivio/get-animes", self.base))
-                    .json(&json!({
-                        "title": query, "type": false, "year": false, "order": false,
-                        "status": false, "genres": false, "offset": 0, "dubbed": false,
-                        "season": false
-                    })),
-            )
-            .await?;
-        let found = match tokio::join!(fetch_json(live), fetch_json(archive)) {
-            (Err(e), Err(_)) => return Err(e),
-            (live, archive) => [("live", live), ("archive", archive)],
-        };
-        let found: Vec<Value> = found
-            .into_iter()
-            .filter_map(|(source, result)| {
-                result
-                    .inspect_err(|e| warn!("AnimeUnity {source} search failed: {e}"))
-                    .ok()
-            })
-            .collect();
-        let mut seen = HashSet::new();
-        Ok(found
-            .iter()
-            .flat_map(|r| items(&r["records"]))
-            .filter_map(parse_record)
-            .filter(|e| seen.insert(e.id))
-            .collect())
+        let request = self
+            .client
+            .get(format!("{}/api/archive", self.base))
+            .query(&[("query", query)]);
+        let found = fetch_json(request).await?;
+        let titles = found["data"]
+            .as_array()
+            .ok_or_else(|| ProviderError::Parse("No data array in search response".into()))?;
+        Ok(titles.iter().flat_map(parse_versions).collect())
     }
 
     async fn seasons(&self, _entry: &MediaEntry) -> ProviderResult<Vec<u32>> {
@@ -206,34 +110,37 @@ impl Provider for AnimeUnity {
     }
 
     async fn episodes(&self, entry: &MediaEntry, _season: u32) -> ProviderResult<Vec<Episode>> {
-        let id = entry.id;
-        let info = self
-            .authed(self.client.get(format!("{}/info_api/{id}/", self.base)))
-            .await?;
-        let total = uint(&fetch_json(info).await?["episodes_count"])
-            .ok_or_else(|| ProviderError::Parse("No episodes_count".into()))?;
-        let pages = try_join_all(page_ranges(total).take(MAX_EPISODE_PAGES).map(
-            |(start, end)| async move {
-                let request = self
-                    .authed(
-                        self.client
-                            .get(format!("{}/info_api/{id}/1", self.base))
-                            .query(&[("start_range", start), ("end_range", end)]),
-                    )
-                    .await?;
-                fetch_json(request).await
-            },
-        ))
+        let url = format!("{}/api/anime/{}/episodes", self.base, entry.id % DUBBED_IDS);
+        let first = fetch_json(self.client.get(&url)).await?;
+        let later = try_join_all(
+            later_tabs(&first)?
+                .map(|start| fetch_json(self.client.get(&url).query(&[("start", start)]))),
+        )
         .await?;
-        let listed: Vec<&Value> = pages
-            .iter()
-            .flat_map(|page| items(&page["episodes"]))
+        let listed: Vec<&Value> = std::iter::once(&first)
+            .chain(&later)
+            .flat_map(|tab| items(&tab["episodes"]))
             .collect();
-        let orders = numbering(listed.iter().map(|ep| number(&ep["number"])).collect());
+        let dubbed = entry.language == "it"
+            || listed
+                .iter()
+                .flat_map(|ep| items(&ep["videos"]))
+                .all(is_dubbed);
         let mut episodes: Vec<Episode> = listed
             .into_iter()
-            .zip(orders)
-            .filter_map(|(ep, order)| parse_episode(order, ep))
+            .filter_map(|ep| {
+                let video = items(&ep["videos"]).find(|video| is_dubbed(video) == dubbed)?;
+                let (number, part) = order(&ep["seq_number_start"])?;
+                Some(Episode {
+                    id: video["id"].as_u64()?,
+                    number,
+                    part,
+                    name: String::new(),
+                    duration: None,
+                    image_url: None,
+                    description: None,
+                })
+            })
             .collect();
         episodes.sort_by_key(Episode::sequence);
         Ok(episodes)
@@ -245,7 +152,7 @@ impl Provider for AnimeUnity {
         _season: Option<u32>,
         episode: Option<&Episode>,
     ) -> ProviderResult<StreamUrl> {
-        let id = match episode {
+        let video = match episode {
             Some(ep) => ep.id,
             None => self
                 .episodes(entry, 1)
@@ -254,15 +161,18 @@ impl Provider for AnimeUnity {
                 .map(|ep| ep.id)
                 .ok_or_else(|| ProviderError::StreamExtraction("No episodes".into()))?,
         };
+        let url = format!(
+            "{}/anime/{}-{}/{video}",
+            self.base,
+            entry.id % DUBBED_IDS,
+            entry.slug
+        );
         fetch_vixcloud(&self.client, &self.base, async || {
-            let embed = self
-                .authed(self.client.get(format!("{}/embed-url/{id}", self.base)))
-                .await?;
-            let embed = fetch_text(embed).await?.trim().to_owned();
-            if !embed.starts_with("http") {
-                return Err(ProviderError::StreamExtraction("Empty embed URL".into()));
-            }
-            Ok(embed)
+            let page = data_page(&fetch_text(self.client.get(&url)).await?)?;
+            page["props"]["embedUrl"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| ProviderError::StreamExtraction("No embed URL".into()))
         })
         .await
     }
@@ -272,190 +182,158 @@ impl Provider for AnimeUnity {
 mod tests {
     use super::*;
     use crate::check::serve;
+    use serde_json::json;
+    use std::time::Duration;
 
-    fn signed_in(base: String) -> AnimeUnity {
-        let auth = Auth {
-            cookie: "XSRF-TOKEN=x".into(),
-            xsrf: "x".into(),
-        };
-        AnimeUnity {
-            client: Http::new(Duration::from_secs(1)),
-            base,
-            auth: Mutex::new(Some((auth, Instant::now()))),
+    fn site(base: String) -> AnimeUnity {
+        AnimeUnity::new(Http::new(Duration::from_secs(1)), base)
+    }
+
+    fn naruto(id: u64, language: &str) -> MediaEntry {
+        MediaEntry {
+            id,
+            language: language.into(),
+            slug: "naruto".into(),
+            ..Default::default()
         }
     }
 
     #[tokio::test]
-    async fn every_page_of_episodes_is_asked_for_at_once() {
+    async fn every_tab_of_episodes_is_asked_for_at_once() {
         let (base, requests) = serve(&[
-            (200, r#"{"episodes_count":361}"#),
-            (200, r#"{"episodes":[{"id":10,"number":"2"}]}"#),
-            (200, r#"{"episodes":[{"id":11,"number":"1"}]}"#),
-            (200, r#"{"episodes":[{"id":12,"number":"3"}]}"#),
+            (200, r#"{"offset":1,"tab_size":120,"total":361,"episodes":[{"seq_number_start":2,"videos":[{"id":10}]}]}"#),
+            (200, r#"{"episodes":[{"seq_number_start":1,"videos":[{"id":11}]}]}"#),
+            (200, r#"{"episodes":[{"seq_number_start":3,"videos":[{"id":12}]}]}"#),
             (200, r#"{"episodes":[]}"#),
         ])
         .await;
-        let episodes = signed_in(base)
-            .episodes(&MediaEntry::default(), 1)
-            .await
-            .unwrap();
+        let episodes = site(base).episodes(&naruto(7, "ja"), 1).await.unwrap();
         let listed: Vec<_> = episodes.iter().map(|e| (e.id, e.number)).collect();
         assert_eq!(listed, [(11, 1), (10, 2), (12, 3)]);
         let requests = requests.lock().unwrap();
-        for range in [
-            "1&end_range=120",
-            "121&end_range=240",
-            "241&end_range=360",
-            "361&end_range=361",
+        for path in [
+            "episodes",
+            "episodes?start=121",
+            "episodes?start=241",
+            "episodes?start=361",
         ] {
-            let range = format!("start_range={range}");
-            assert_eq!(requests.iter().filter(|r| r.contains(&range)).count(), 1);
+            let path = format!("GET /api/anime/7/{path} ");
+            assert_eq!(requests.iter().filter(|r| r.starts_with(&path)).count(), 1);
         }
     }
 
     #[tokio::test]
-    async fn an_unreadable_episode_number_does_not_take_a_real_one() {
-        let (base, _) = serve(&[
-            (200, r#"{"episodes_count":3}"#),
-            (200, r#"{"episodes":[{"id":10,"number":"1"},{"id":11,"number":"OVA"},{"id":12,"number":"2"}]}"#),
-        ])
+    async fn each_version_lists_its_own_videos() {
+        const EPISODES: &str = r#"{"offset":1,"tab_size":120,"total":2,"episodes":[
+            {"seq_number_start":1,"videos":[{"id":20,"language":"ita"},{"id":10,"language":"jpn"}]},
+            {"seq_number_start":2,"videos":[{"id":11,"language":"chn"}]}
+        ]}"#;
+        let (base, requests) = serve(&[(200, EPISODES), (200, EPISODES), (200, EPISODES)]).await;
+        let site = site(base);
+        for (id, language, videos) in [
+            (7, "ja", vec![10, 11]),
+            (7, "it", vec![20]),
+            (DUBBED_IDS + 7, "it", vec![20]),
+        ] {
+            let episodes = site.episodes(&naruto(id, language), 1).await.unwrap();
+            assert_eq!(episodes.iter().map(|e| e.id).collect::<Vec<_>>(), videos);
+        }
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.starts_with("GET /api/anime/7/episodes "))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_italian_only_title_saved_as_japanese_keeps_its_episodes() {
+        let (base, _) = serve(&[(
+            200,
+            r#"{"offset":1,"tab_size":120,"total":1,"episodes":[{"seq_number_start":1,"videos":[{"id":20,"language":"ita"}]}]}"#,
+        )])
         .await;
-        let episodes = signed_in(base)
-            .episodes(&MediaEntry::default(), 1)
+        let episodes = site(base).episodes(&naruto(7, "ja"), 1).await.unwrap();
+        assert_eq!(episodes.iter().map(|e| e.id).collect::<Vec<_>>(), [20]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_another_shape_is_an_error() {
+        let (base, _) = serve(&[(200, "{}"), (200, "{}")]).await;
+        let site = site(base);
+        assert!(site.search("naruto").await.is_err());
+        assert!(site.episodes(&naruto(7, "ja"), 1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dub_plays_from_the_page_of_its_video() {
+        const PLAYER: &str = "<script>window.masterPlaylist = { params: { 'token': 't', 'expires': 'e' }, url: 'https://v.co/p/1' }</script>";
+        let (player, _) = serve(&[(200, PLAYER)]).await;
+        let page: &str = format!(
+            r#"<div data-page="{{&quot;props&quot;:{{&quot;embedUrl&quot;:&quot;{player}&quot;}}}}"></div>"#
+        )
+        .leak();
+        let (base, requests) = serve(vec![(200, page)].leak()).await;
+        let stream = site(base)
+            .stream(
+                &naruto(DUBBED_IDS + 7, "it"),
+                Some(1),
+                Some(&Episode::numbered(20, "")),
+            )
             .await
             .unwrap();
-        let listed: Vec<_> = episodes.iter().map(|e| (e.id, e.number)).collect();
-        assert_eq!(listed, [(10, 1), (12, 2), (11, 3)]);
-    }
-
-    #[tokio::test]
-    async fn a_search_keeps_what_one_source_found_when_the_other_fails() {
-        const FOUND: &str = r#"{"records":[{"id":7,"title":"Naruto"}]}"#;
-        let (base, _) = serve(&[(404, ""), (200, FOUND)]).await;
-        let entries = signed_in(base).search("naruto").await.unwrap();
-        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [7]);
-        let (base, _) = serve(&[(404, ""), (404, "")]).await;
-        assert!(signed_in(base).search("naruto").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_title_found_twice_in_a_search_is_listed_once() {
-        const FOUND: &str = r#"{"records":[{"id":7,"title":"Naruto"}]}"#;
-        let (base, _) = serve(&[(200, FOUND), (200, FOUND)]).await;
-        let entries = signed_in(base).search("naruto").await.unwrap();
-        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), [7]);
-    }
-
-    fn set_cookies(values: &[&str]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for value in values {
-            headers.append(SET_COOKIE, value.parse().unwrap());
-        }
-        headers
+        assert_eq!(stream.url, "https://v.co/p/1?token=t&expires=e");
+        assert!(requests.lock().unwrap()[0].starts_with("GET /anime/7-naruto/20 "));
     }
 
     #[test]
-    fn cookie_reads_last_matching_set_cookie_raw() {
-        let headers = set_cookies(&[
-            "XSRF-TOKEN=old; path=/",
-            "XSRF-TOKEN-OTHER=x",
-            "animeunity_session=s%20id; httponly",
-            "XSRF-TOKEN=eyJ%3D%3D; expires=Wed; path=/",
-        ]);
-        assert_eq!(cookie(&headers, "XSRF-TOKEN"), Some("eyJ%3D%3D"));
-        assert_eq!(cookie(&headers, "animeunity_session"), Some("s%20id"));
-        assert_eq!(cookie(&headers, "missing"), None);
-    }
-
-    #[test]
-    fn auth_sends_raw_cookies_and_a_decoded_xsrf_header() {
-        let auth = Auth::new(&set_cookies(&[
-            "XSRF-TOKEN=eyJ%2Bx%3D%3D; path=/",
-            "animeunity_session=s%3D; httponly",
-        ]))
-        .unwrap();
-        assert_eq!(
-            auth.cookie,
-            "XSRF-TOKEN=eyJ%2Bx%3D%3D; animeunity_session=s%3D"
-        );
-        assert_eq!(auth.xsrf, "eyJ+x==");
-        assert!(matches!(
-            Auth::new(&set_cookies(&["XSRF-TOKEN=; path=/"])),
-            Err(ProviderError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn parse_record_prefers_english_title() {
+    fn a_dubbed_title_is_listed_in_both_versions() {
         let record = json!({
-            "id": 9, "slug": "naruto", "episodes_count": 220, "type": "TV",
-            "title_eng": "Naruto", "title": "NARUTO", "title_it": "",
-            "date": "2002-10-03", "score": 8.04, "imageurl": "https://img/n.jpg", "plot": " Ninja ",
-            "cover": "https://img/cover.jpg"
+            "id": 9, "slug": "naruto", "type": "tv", "year": 2002, "score": "8.82",
+            "title": "Naruto", "title_ja": "NARUTO", "title_it": "Naruto", "plot": " Ninja ",
+            "images": { "poster": "https://img/n.jpg", "banner": null, "cover": "https://img/c.jpg" },
+            "variants": [{ "language": "ita" }, { "language": "jpn" }]
         });
-        let entry = parse_record(&record).unwrap();
-        assert_eq!(entry.name, "Naruto");
+        let entries: Vec<_> = parse_versions(&record).collect();
+        let listed: Vec<_> = entries
+            .iter()
+            .map(|e| (e.id, e.name.as_str(), e.language.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(9, "Naruto", "ja"), (DUBBED_IDS + 9, "Naruto (ITA)", "it")]
+        );
+        let entry = &entries[0];
         assert_eq!(entry.alternative_names, ["NARUTO"]);
         assert_eq!(entry.slug, "naruto");
         assert_eq!(entry.media_type, MediaType::Series);
         assert_eq!(entry.year.as_deref(), Some("2002"));
-        assert_eq!(entry.score.as_deref(), Some("8.04"));
-        assert_eq!(entry.language, "ja");
+        assert_eq!(entry.score.as_deref(), Some("8.82"));
         assert_eq!(entry.image_url.as_deref(), Some("https://img/n.jpg"));
+        assert_eq!(entry.backdrop_url.as_deref(), Some("https://img/c.jpg"));
         assert_eq!(entry.description.as_deref(), Some("Ninja"));
-        assert_eq!(entry.backdrop_url.as_deref(), Some("https://img/cover.jpg"));
     }
 
     #[test]
-    fn parse_record_detects_movies_and_requires_a_title() {
-        let movie =
-            parse_record(&json!({ "id": 1, "title": "Akira", "type": "Movie", "score": "7.9" }))
-                .unwrap();
-        assert_eq!(movie.media_type, MediaType::Movie);
-        assert_eq!(movie.score.as_deref(), Some("7.9"));
-        assert_eq!(movie.slug, "");
-        assert_eq!(movie.description, None);
-        assert!(parse_record(&json!({ "id": 1, "title": "" })).is_none());
-    }
-
-    #[test]
-    fn page_ranges_cover_the_episode_count() {
-        assert_eq!(page_ranges(0).count(), 0);
-        assert_eq!(page_ranges(5).collect::<Vec<_>>(), [(1, 5)]);
+    fn a_title_is_listed_only_in_the_versions_it_has() {
+        let mut record = json!({
+            "id": 1, "title": "Akira", "type": "movie", "variants": [{ "language": "ita" }]
+        });
+        let entries: Vec<_> = parse_versions(&record).collect();
+        assert_eq!(entries.len(), 1);
         assert_eq!(
-            page_ranges(241).collect::<Vec<_>>(),
-            [(1, 120), (121, 240), (241, 241)]
+            (entries[0].id, entries[0].name.as_str()),
+            (1, "Akira (ITA)")
         );
-        assert_eq!(page_ranges(240).last(), Some((121, 240)));
-        assert_eq!(
-            page_ranges(u32::MAX).last(),
-            Some((u32::MAX - 14, u32::MAX))
-        );
+        assert_eq!(entries[0].media_type, MediaType::Movie);
+        record["title"] = "".into();
+        assert_eq!(parse_versions(&record).count(), 0);
     }
 
     #[test]
-    fn parse_episode_handles_numeric_formats_and_missing_names() {
-        let ep = parse_episode(
-            (12, Some(50)),
-            &json!({ "id": 5, "number": "12.5", "title": null, "title_it": "Dodici" }),
-        )
-        .unwrap();
-        assert_eq!(
-            (ep.id, ep.number, ep.part, ep.name.as_str()),
-            (5, 12, Some(50), "Dodici")
-        );
-        let ep = parse_episode((4, None), &json!({ "id": 6, "number": "OVA" })).unwrap();
-        assert_eq!((ep.number, ep.name.as_str()), (4, ""));
-        assert!(parse_episode((1, None), &json!({ "number": 1 })).is_none());
-    }
-
-    #[test]
-    fn number_rejects_negative_and_missing_values() {
-        assert_eq!(number(&json!(3)), Some((3, None)));
-        assert_eq!(number(&json!(7.5)), Some((7, Some(50))));
-        assert_eq!(number(&json!("7.25")), Some((7, Some(25))));
-        assert_eq!(number(&json!("7.0")), Some((7, None)));
-        assert_eq!(number(&json!(-1)), None);
-        assert_eq!(number(&json!(null)), None);
+    fn order_reads_whole_and_half_episodes() {
+        assert_eq!(order(&json!(3)), Some((3, None)));
+        assert_eq!(order(&json!(7.5)), Some((7, Some(50))));
+        assert_eq!(order(&json!(null)), None);
     }
 }

@@ -12,7 +12,7 @@ const BASE: &str = "https://public.aurora.enhanced.live";
 const SHOW_BLOCKS: [&str; 2] = ["sonicShowBlock", "sonicPlaylistBlock"];
 const IMAGE_BUCKETS: &str = "https://s3.eu-west-1.amazonaws.com/";
 const IMAGE_SERVICE: &str = "https://d2v9mhsiek5lbq.cloudfront.net/";
-const IMAGE_WIDTH: u32 = 400;
+const IMAGE_WIDTH: u32 = 600;
 
 pub struct Aurora {
     client: Http,

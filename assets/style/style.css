@@ -566,7 +566,6 @@ svg {
   position: relative;
   display: flex;
   align-items: flex-end;
-  gap: 40px;
   min-height: min(72vh, 560px);
   padding: 72px 40px 36px;
   overflow: hidden;
@@ -600,7 +599,7 @@ svg {
 .hero.ambient .hero-art {
   filter: blur(48px) saturate(1.4);
   transform: scale(1.25);
-  opacity: 0.55;
+  opacity: 0.3;
 }
 
 .hero>.back-button {
@@ -639,6 +638,10 @@ svg {
   flex: 1;
   min-width: 0;
   max-width: 600px;
+}
+
+.hero.ambient .hero-content {
+  max-width: min(600px, 60%);
 }
 
 .hero-title {
@@ -730,11 +733,13 @@ svg {
 }
 
 .hero-poster {
-  align-self: center;
-  width: 180px;
-  flex-shrink: 0;
-  border-radius: 10px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: -1;
+  height: 100%;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 45%);
+  mask-image: linear-gradient(90deg, transparent, #000 45%);
 }
 
 .episodes {

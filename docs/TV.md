@@ -52,8 +52,8 @@ cross-site request natively, answering CORS itself; a small script added to
 them. What a browser still forbids also applies on both: requests cannot set
 `Cookie`, `Referer` or `User-Agent`, and responses do not expose `Set-Cookie`.
 RaiPlay, Aurora and StreamingCommunity's catalogue do not need them;
-AnimeUnity's login flow needs them, so AnimeUnity works in the desktop app
-only. vixcloud's embed page, which StreamingCommunity's playback goes through,
+AnimeUnity's login flow did until its site was rebuilt, so it is in the desktop
+app only. vixcloud's embed page, which StreamingCommunity's playback goes through,
 answers 403 without a `Referer`. `MainActivity` sends the app's origin, so
 Android TVs play it, after a new TV install since an in-app update does not
 replace the Java host. A Samsung TV runs the app as a `file://` page, and such

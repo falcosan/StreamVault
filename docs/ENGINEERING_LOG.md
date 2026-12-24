@@ -532,19 +532,20 @@ answered 200, and Aurora accepted an `Authorization` header. The Tizen web
 runtime does not apply CORS to an installed widget. Browser rules on headers
 still apply: requests cannot set `Cookie`, `Referer` or `User-Agent`, and
 responses do not expose `Set-Cookie`. RaiPlay, Aurora and StreamingCommunity's
-catalogue do not need them; AnimeUnity's login flow does, so it works in the
-desktop app only. vixcloud's embed page, which StreamingCommunity's playback
-goes through, answers 403 without a `Referer` (gotcha 48): the Android host
-sends the app's origin, and a local page sends an empty one, so a Samsung TV
-fetches the embed page from a hidden frame on vixcloud's own site (gotcha 64).
+catalogue do not need them; AnimeUnity's login flow did until its site was
+rebuilt (gotcha 86), so it is in the desktop app only. vixcloud's embed page,
+which StreamingCommunity's playback goes through, answers 403 without a
+`Referer` (gotcha 48): the Android host sends the app's origin, and a local page
+sends an empty one, so a Samsung TV fetches the embed page from a hidden frame
+on vixcloud's own site (gotcha 64).
 
 ### 9.2 Making the providers build for WASM
 
 - `JoinSet` → `futures::join_all`: there is no tokio runtime in the browser,
   and results now keep provider order.
 - Retry back-off sleeps with `tokio::time::sleep` natively and `gloo-timers`
-  on WASM. AnimeUnity, whose login a TV cannot do (§9.1), is left out of the
-  WASM build.
+  on WASM. AnimeUnity, whose old login a TV cannot do (§9.1), is left out of
+  the WASM build.
 - A small `Http` wrapper applies the request timeout per request, because WASM
   `reqwest` has no client-level timeout. All providers share one client without
   a cookie store: StreamingCommunity serves its catalogue, search, title pages
@@ -1260,6 +1261,9 @@ Samsung installs use no external tool on either.
 | 81  | the Android TV sync token shows in `ps`                      | the installer passed it to `adb shell am start` as an argument                                                                                                      | the token goes in a randomly named file the TV deletes as it reads it |
 | 82  | a season finished in the browser stays in Continue Watching  | the watch page lists only its own season, so at a season's end the userscript found no next episode and wrote nothing                                               | the userscript loads the next season's page and queues its first episode, like the apps |
 | 83  | settings back to defaults after setting up a new Mac         | a missing `config.json` was written with the defaults, even when iCloud had simply not downloaded it yet                                                            | the app never writes `config.json`; without one it uses the defaults |
+| 84  | a giant play icon fills the Android TV player while it loads | Android's WebView paints its own 48 dp icon, stretched, on a `<video>` without a `poster`                                                                           | the player's `<video>` has a transparent `poster`                                                              |
+| 85  | a title page shows a small poster card, not a full image     | some titles come with only a vertical poster, and the page drew it as a card                                                                                        | the poster fills the hero's height at the right edge and fades into the blurred art                            |
+| 86  | AnimeUnity's search, episodes and playback answer 404        | the site was rebuilt: new addresses, no login, and the Italian dub is a version of the title, no longer a title of its own                                          | read the new `/api`; a dub is listed as _Title (ITA)_, with an id of its own (`DUBBED_IDS`)                    |
 
 ---
 
@@ -1312,9 +1316,9 @@ Samsung installs use no external tool on either.
   `windows` and `macos` jobs of `deploy.yml` have published every release
   since v1.1.5. The inlined hls.js the Windows app streams with played in the
   macOS app, not yet in WebView2.
-- AnimeUnity's cookie-based login cannot work under browser header rules
-  (§9.1), so the TV build leaves it out. Its search failed with HTTP 405 until `domains.json` followed the
-  site's move to `animeunity.co` (the old domain's 301 turned the POST into a GET).
+- The TV build leaves AnimeUnity out because its cookie-based login could not
+  work under browser header rules (§9.1). The rebuilt site (gotcha 86) needs no
+  login, but it has not been tried on a TV.
 - Aurora accepts the realm token but answers 403 `access.denied.geoblocked`
   outside Italy, and its homepages carry no `X-REALM-DPLAY` token, so videos of
   that realm cannot play.

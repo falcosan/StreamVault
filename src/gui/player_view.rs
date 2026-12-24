@@ -9,6 +9,8 @@ const CAST_ICON: &str = include_str!("../../assets/img/vector/cast.svg");
 const PAUSE_ICON: &str = include_str!("../../assets/img/vector/pause.svg");
 const FULLSCREEN_ICON: &str = include_str!("../../assets/img/vector/fullscreen.svg");
 const FULLSCREEN_EXIT_ICON: &str = include_str!("../../assets/img/vector/fullscreen-exit.svg");
+const TRANSPARENT_POSTER: &str =
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 #[component]
 pub fn PlayerView() -> Element {
@@ -232,6 +234,7 @@ fn Video(url: String, start: f64, tracks: Vec<(String, String)>) -> Element {
         video {
             class: "player-video",
             autoplay: true,
+            poster: TRANSPARENT_POSTER,
             onmounted: move |_| app.player.attach(&url, start, &app.prefs.peek()),
             onclick: move |_| app.player.toggle(),
             for (src, language) in tracks {
