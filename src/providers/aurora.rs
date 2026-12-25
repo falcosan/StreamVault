@@ -162,7 +162,7 @@ fn served_image(url: &str) -> String {
     let request = json!({
         "bucket": bucket,
         "key": key,
-        "edits": { "resize": { "fit": "cover", "width": IMAGE_WIDTH } }
+        "edits": { "resize": { "fit": "cover", "width": IMAGE_WIDTH }, "toFormat": "webp" }
     });
     format!("{IMAGE_SERVICE}{}", STANDARD.encode(request.to_string()))
 }
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(
             request,
             json!({ "bucket": "loma-media-it", "key": "nove-it-image-a.jpg",
-                    "edits": { "resize": { "fit": "cover", "width": IMAGE_WIDTH } } })
+                    "edits": { "resize": { "fit": "cover", "width": IMAGE_WIDTH }, "toFormat": "webp" } })
         );
         let public = "https://images.aurora.enhanced.live/it/images/video/EHD_1/default.jpg";
         let videos = json!({ "blocks": [{ "type": "sonicShowBlock", "items": [

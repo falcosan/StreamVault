@@ -1,5 +1,6 @@
 use super::{MAX_SAFE_INTEGER, stable_hash};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 const JSON_ROUNDING: u64 = 1 << 11;
 
@@ -24,7 +25,43 @@ pub struct MediaEntry {
     pub score: Option<String>,
     pub image_url: Option<String>,
     pub backdrop_url: Option<String>,
+    #[serde(skip)]
+    pub logo_url: Option<String>,
     pub description: Option<String>,
+    #[serde(skip)]
+    pub coming_soon: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShelfKind {
+    Trending,
+    Ranked,
+    #[default]
+    Plain,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub path: &'static str,
+    pub genre: Option<String>,
+    pub number: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Shelf {
+    pub title: String,
+    pub kind: ShelfKind,
+    pub entries: Vec<MediaEntry>,
+    pub next: Option<Page>,
+    pub loading: bool,
+}
+
+impl Shelf {
+    pub fn extend(&mut self, fresh: impl IntoIterator<Item = MediaEntry>) {
+        let mut seen: HashSet<_> = self.entries.iter().map(MediaEntry::key).collect();
+        self.entries
+            .extend(fresh.into_iter().filter(|entry| seen.insert(entry.key())));
+    }
 }
 
 pub type EpisodeOrder = (u32, Option<u8>);
@@ -127,6 +164,7 @@ impl MediaEntry {
         self.media_type == MediaType::Movie
     }
 
+    #[cfg(feature = "desktop")]
     pub fn display_title(&self) -> String {
         match &self.year {
             Some(year) => format!("{} ({year})", self.name),
@@ -134,6 +172,7 @@ impl MediaEntry {
         }
     }
 
+    #[cfg(feature = "desktop")]
     pub fn title(&self, season: Option<u32>, episode: Option<&Episode>) -> String {
         match (season, episode) {
             (Some(season), Some(episode)) => format!("{} {}", self.name, episode.label(season)),
@@ -227,6 +266,19 @@ mod tests {
     }
 
     #[test]
+    fn a_row_takes_only_titles_it_does_not_have() {
+        let titles = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| MediaEntry { id: *id, ..movie() })
+                .collect::<Vec<_>>()
+        };
+        let mut shelf = Shelf::default();
+        shelf.extend(titles(&[1, 2]));
+        shelf.extend(titles(&[2, 3, 3]));
+        assert_eq!(shelf.entries, titles(&[1, 2, 3]));
+    }
+
+    #[test]
     fn episode_synopses_are_never_persisted() {
         let episode = Episode {
             description: Some("Plot".into()),
@@ -238,6 +290,7 @@ mod tests {
         assert_eq!(restored.description, None);
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn display_title_appends_year_when_known() {
         assert_eq!(movie().display_title(), "Inception (2010)");
@@ -261,6 +314,7 @@ mod tests {
         assert_eq!(Episode::numbered(12, "Pilot").label(10), "S10E12 - Pilot");
     }
 
+    #[cfg(feature = "desktop")]
     #[test]
     fn episode_title_includes_name_only_when_present() {
         let show = MediaEntry {

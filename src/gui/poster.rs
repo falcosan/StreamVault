@@ -1,89 +1,140 @@
 use crate::app::AppState;
 use crate::i18n::{Text, text};
-use crate::providers::{MediaEntry, stable_hash};
+use crate::providers::{Episode, MediaEntry};
 use dioxus::prelude::*;
 
-const POSTER_COLORS: [&str; 16] = [
-    "#8b1a1a", "#0d3b66", "#3b0a5c", "#144014", "#6b3a00", "#5c0e0e", "#0a2a4a", "#400a50",
-    "#4a0e0e", "#003a3a", "#3e2123", "#1b2a41", "#2d1b00", "#1a0a2e", "#0e331a", "#331a0e",
-];
-pub(super) const GHOST_CARDS: usize = 18;
+const GHOST_CARDS: usize = 18;
 
-pub(super) fn poster_color(name: &str) -> &'static str {
-    let index = stable_hash(name) % POSTER_COLORS.len() as u64;
-    POSTER_COLORS[usize::try_from(index).unwrap_or_default()]
-}
-
-pub fn card_background(name: &str, image: Option<&str>) -> String {
-    let color = poster_color(name);
-    let Some(url) = image else {
-        return format!("background-color: {color};");
-    };
-    let mut escaped = String::with_capacity(url.len());
-    for c in url.chars().filter(|c| !c.is_control()) {
-        if matches!(c, '"' | '\\') {
-            escaped.push('\\');
-        }
-        escaped.push(c);
-    }
-    format!("background-color: {color}; background-image: url(\"{escaped}\");")
-}
-
-pub(super) fn format_score(t: &Text, score: &str) -> String {
+fn format_score(t: &Text, score: &str) -> String {
     score.parse::<f64>().map_or_else(
         |_| score.to_owned(),
         |v| format!("{v:.1}").replace('.', t.decimal),
     )
 }
 
-pub(super) fn badge(t: &Text, entry: &MediaEntry) -> (&'static str, &'static str) {
-    if entry.is_movie() {
-        ("badge-movie", t.movie)
-    } else {
-        ("badge-series", t.series)
+pub(super) fn still<'a>(entry: &'a MediaEntry, episode: Option<&'a Episode>) -> Option<&'a str> {
+    episode
+        .and_then(|episode| episode.image_url.as_deref())
+        .or(entry.backdrop_url.as_deref())
+        .or(entry.image_url.as_deref())
+}
+
+#[component]
+pub fn Still(entry: MediaEntry, episode: Option<Episode>) -> Element {
+    let app = use_context::<AppState>();
+    let saved = still(&entry, episode.as_ref()).map(String::from);
+    let moved = use_resource(use_reactive(
+        (&entry.provider, &saved),
+        move |(provider, saved)| async move { app.moved_image(provider, &saved?).await },
+    ));
+    let url = moved.read().clone().flatten().or(saved);
+    rsx! {
+        if let Some(url) = url {
+            Art { url }
+        }
     }
 }
 
 #[component]
-pub(super) fn PosterCard(entry: MediaEntry) -> Element {
-    let app = use_context::<AppState>();
+pub(super) fn Art(url: String) -> Element {
+    let mut missing = use_signal(|| None);
+    let hidden = missing.read().as_ref() == Some(&url);
+    rsx! {
+        span { class: "poster-art", hidden,
+            FadeIn {
+                url: url.clone(),
+                lazy: true,
+                onerror: move |()| missing.set(Some(url.clone())),
+            }
+            span { class: "sheen" }
+        }
+    }
+}
+
+#[component]
+pub(super) fn FadeIn(
+    url: String,
+    #[props(default)] class: &'static str,
+    #[props(default)] alt: String,
+    #[props(default)] lazy: bool,
+    #[props(default)] onerror: EventHandler<()>,
+) -> Element {
+    let mut loaded = use_signal(|| None);
+    let state = if loaded.read().as_ref() == Some(&url) {
+        "loaded"
+    } else {
+        ""
+    };
+    rsx! {
+        img {
+            class: "fade-in {class} {state}",
+            loading: if lazy { "lazy" },
+            src: "{url}",
+            alt,
+            onload: move |_| loaded.set(Some(url.clone())),
+            onerror: move |_| onerror.call(()),
+        }
+    }
+}
+
+#[component]
+pub(super) fn Facts(entry: MediaEntry, children: Element) -> Element {
     let t = text();
-    let background = card_background(&entry.name, entry.image_url.as_deref());
-    let (tone, label) = badge(t, &entry);
+    let kind = if entry.is_movie() { t.movie } else { t.series };
     let score = entry.score.as_deref().map(|score| format_score(t, score));
+    rsx! {
+        span { class: "facts",
+            span { "{kind}" }
+            if let Some(year) = &entry.year {
+                span { "{year}" }
+            }
+            if let Some(score) = score {
+                span { class: "score", "★ {score}" }
+            }
+            {children}
+        }
+    }
+}
+
+#[component]
+pub(super) fn PosterCard(
+    entry: MediaEntry,
+    #[props(default)] shelf: usize,
+    children: Element,
+) -> Element {
+    let app = use_context::<AppState>();
     let target = entry.clone();
     rsx! {
         button {
             class: "poster-card",
-            style: "{background}",
-            "data-focus": "entry-{entry.provider}-{entry.id}",
+            "data-focus": "entry-{shelf}-{entry.provider}-{entry.id}",
             onclick: move |_| app.open(target.clone()),
-            span { class: "poster-provider", "{entry.provider_name}" }
-            if let Some(score) = score {
-                span { class: "poster-score", "★ {score}" }
+            span { class: "poster-name", aria_hidden: true, "{entry.name}" }
+            if let Some(url) = &entry.image_url {
+                Art { url }
             }
             span { class: "poster-overlay",
                 span { class: "poster-title", "{entry.name}" }
-                span { class: "poster-meta",
-                    span { class: "badge {tone}", "{label}" }
-                    if let Some(year) = &entry.year {
-                        span { class: "poster-year", "{year}" }
-                    }
-                }
+                Facts { entry: entry.clone() }
+                {children}
             }
         }
     }
 }
 
 #[component]
-pub(super) fn GhostCards(count: usize, label: &'static str) -> Element {
+pub(super) fn GhostCard() -> Element {
     rsx! {
-        div {
-            class: "media-grid skeleton",
-            role: "progressbar",
-            aria_label: label,
-            for index in 0..count {
-                div { key: "{index}", class: "poster-card ghost" }
+        div { class: "poster-card ghost", span { class: "sheen" } }
+    }
+}
+
+#[component]
+pub(super) fn GhostCards(label: &'static str) -> Element {
+    rsx! {
+        div { class: "media-grid", role: "progressbar", aria_label: label,
+            for index in 0..GHOST_CARDS {
+                GhostCard { key: "{index}" }
             }
         }
     }
@@ -95,23 +146,17 @@ mod tests {
     use crate::i18n::Lang;
 
     #[test]
-    fn poster_color_is_deterministic() {
-        assert_eq!(poster_color("Lost"), "#6b3a00");
-    }
-
-    #[test]
-    fn card_background_escapes_the_image_url() {
-        assert_eq!(
-            card_background("Lost", Some("https://i/a\"b\\c\n.jpg")),
-            format!(
-                "background-color: {}; background-image: url(\"https://i/a\\\"b\\\\c.jpg\");",
-                poster_color("Lost")
-            )
-        );
-        assert_eq!(
-            card_background("Lost", None),
-            format!("background-color: {};", poster_color("Lost"))
-        );
+    fn stills_prefer_the_episode_and_then_the_wide_image() {
+        let mut entry = MediaEntry {
+            image_url: Some("poster".into()),
+            ..Default::default()
+        };
+        assert_eq!(still(&entry, None), Some("poster"));
+        entry.backdrop_url = Some("backdrop".into());
+        let mut episode = Episode::numbered(1, "Pilot");
+        assert_eq!(still(&entry, Some(&episode)), Some("backdrop"));
+        episode.image_url = Some("still".into());
+        assert_eq!(still(&entry, Some(&episode)), Some("still"));
     }
 
     #[test]

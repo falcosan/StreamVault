@@ -36,8 +36,9 @@ StreamVault/            one crate, one device feature per build
 │   │                   or runs the installer (`deploy`)
 │   ├── app.rs          AppState + App root, shared by every device
 │   ├── player.rs       player controller (state + channel to player.js)
-│   ├── gui/            the views (home_view, search_view, details_view,
-│   │                   player_view) and their parts (navbar, poster)
+│   ├── gui/            the views (home_view, category_view, search_view,
+│   │                   details_view, player_view) and their parts (navbar,
+│   │                   billboard, shelf, poster)
 │   ├── i18n/           the interface text, one file per language (en, it),
 │   │                   chosen from the system or TV language
 │   ├── providers/      StreamingCommunity, RaiPlay, Aurora, AnimeUnity, models
@@ -593,7 +594,7 @@ desktop-browser testing):
 
 | Remote button                 | keyCode                | Browsing                                         | Player                                                             |
 | ----------------------------- | ---------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
-| Up / Down / Left / Right      | 38 / 40 / 37 / 39      | spatial focus move                               | seek 10 s on the progress bar, otherwise move between controls     |
+| Up / Down / Left / Right      | 38 / 40 / 37 / 39      | spatial focus move; past the slideshow's buttons, the previous or next title | seek 10 s on the progress bar, otherwise move between controls     |
 | OK                            | 13                     | click focused element                            | play/pause on the progress bar, otherwise press the focused button |
 | Return                        | 10009                  | history back; on Home back to the top, then exit | close the track menu, otherwise stop                               |
 | Play/Pause, Play, Pause, Stop | 10252 / 415 / 19 / 413 |                                                  | transport                                                          |
@@ -602,27 +603,91 @@ desktop-browser testing):
 
 ### 10.3 Spatial focus engine
 
-There is no DOM tab-order that matches a 2-D grid, so focus moves
-geometrically. A candidate must lie beyond the current element's centre in the
-pressed direction; the distance along that axis is the edge gap (or the centre
-distance when the boxes overlap, which keeps the Continue Watching ✕ reachable
-with Up but skipped by Right). Candidates that overlap on the cross axis win; ties
-fall back to `gap × 2 + cross gap`, then centre offset. This matches Chromium's
-own spatial navigation closely enough that Up from the right edge of the grid
-reaches the search button, while Up from the left reaches Continue Watching. The
-ranking is pure Rust with unit tests (`remote.rs`). A move that enters a group
-(`role="group"`, the season chips) from outside lands on its selected member
-(`aria-pressed`), the roving focus of WAI-ARIA, so Up from the episodes reaches
-the season they belong to.
+There is no DOM tab-order that matches a 2-D grid, so focus moves geometrically. A
+candidate must lie beyond the current element's centre in the pressed direction; the
+distance along that axis is the edge gap (or the centre distance when the boxes overlap,
+which keeps the Continue Watching ✕ reachable with Up but skipped by Right). The nearest
+row wins, and in it the nearest element (`gap × 20 + cross gap`, then centre offset), so
+from the fifth card of a row Up reaches a Continue Watching with a single title,
+although nothing there is above that card. The navbar, which does not scroll, counts as
+being at the top of the page. From it, Left and Right stay in it, because cards scrolled
+behind it are at its height, and Down goes to what is on screen. The ranking is pure
+Rust with unit tests (`remote.rs`). A move that enters a group (`role="group"`, the
+season chips) from outside lands on its selected member (`aria-pressed`), the roving
+focus of WAI-ARIA, so Up from the episodes reaches the season they belong to; a hero's
+buttons are entered the same way, by _Play_.
 
-Focus survives screen changes: navigating stores the focused element's
-`data-focus` key in the history, Return restores it, and a `MutationObserver`
-gives focus to the first `[data-focus]` element whenever nothing is focused
-(first poster at start-up, _Play_ on a details page, first result after a search).
-It also watches `disabled`: a series' _Play_ is disabled until its episodes load
-and cannot take focus before, so it gets it when it is enabled. Return on Home
-first brings a scrolled catalogue back to its first item, so the navbar and the
-search are one press away; only Return at the top leaves the app.
+Focus survives screen changes: navigating stores the focused element's `data-focus` key
+in the history, Return restores it, and a `MutationObserver` gives focus to the first
+`[data-focus]` element whenever nothing is focused (_Play_ of the slideshow at start-up
+and of a details page, first result after a search). A series' _Play_ is
+`aria-disabled`, not `disabled`, until its episodes load: it keeps the focus, also when
+there are none, so the arrows always start from somewhere. Return on Home first brings a
+scrolled catalogue back to the slideshow, so the navbar and the search are one press
+away; only Return at the top leaves the app.
+
+Home is StreamingCommunity's own: a slideshow of up to thirty trending titles that
+are out (`billboard.rs`) and one row per slider (`shelf.rs`). The page brings the first
+three rows; the next six are asked for near the bottom, so their posters do not
+delay the slideshow's image at start-up. A row shows twenty titles and ends in
+_See all_, which opens the category's page (`category_view.rs`): the whole grid,
+which asks for its next 60 titles near the bottom. The slideshow has no timer in
+Rust: the bar on the current title of its rail is a CSS animation whose
+`animationend` turns the slide, so hover, keyboard focus and scrolling pause it with
+`animation-play-state` and reduced motion removes it. The bar starts once the
+slide's image has loaded or failed. On the TV the slideshow keeps going while the
+remote is on it, so a press right after it turns by itself is for the title that was
+there. A row's offset is kept by its title, because a page change
+unmounts Home; Continue Watching starts over after playing something, which moves to
+its front.
+
+The rail shows the posters of the current title and the five that follow, instead
+of thirty dots: past seven or eight, dots say neither where you are nor what comes
+next ([Baymard](https://baymard.com/blog/page-control-ui)). It is a shortcut for
+the mouse (`tabindex="-1"`, which the remote also skips). The arrows at the edges,
+and Left and Right on the keyboard, do the same. With the remote the focus engine
+presses those arrows when it finds nothing on that side, because a key may arrive
+without its name (§10.2). A held key turns one title only: thirty in a row ask for
+more images than the site allows.
+Both neighbours of the slide are loaded ahead. The old image stays under the new
+one only if the new one is ready to fade in; otherwise the title's own poster,
+blurred, holds its place, so a title never shows another title's image.
+
+The rail is one strip that slides whole: every poster has its own place, counted
+without end, so going past the last title keeps moving the same way.
+
+A row's arrows move it by whole cards (`turn_row.js`): `scrollLeft` goes to its final,
+aligned value at once and the strip travels there with an additive `transform`
+animation, so quick presses add up. The end comes from the strip's own width,
+because a strip that is moving makes the row scroll further than it should. There is
+no `scroll-snap`: WebKit snaps again on every layout change (gotcha 92).
+
+Rows that fail are not lost: a batch of rows goes back to the end of its queue and a
+category keeps the page it was asking for, and both are asked for again after ten
+seconds, then twenty, up to once a minute, so an app left open does not flood a site
+that is refusing requests and the rows come back soon after the network does. After
+about nine minutes the app stops asking and the grey cards go away; leaving the category
+and coming back starts over, and in a long one so does scrolling to its end. The mark at
+the end of the grid is mounted again with every page to ask for (its `key`) and asks for
+it if it is near the screen: a page that only repeats titles does not leave the category
+stuck. It is taller while the grey cards show, so it does not leave the screen and come
+back when they go, which would ask again by itself. Posters load lazily, because a
+category can hold hundreds and the screen shows about eighteen.
+
+While an image loads, its place is a neutral tile crossed by a soft light, and the
+image fades in over it (`Art`, `FadeIn`). The light is a `transform`, so the page
+spends no CPU on it, on screen or off; `content-visibility: auto`, meant to pause it
+off screen, cost 13% of a core in WebKit. The TV and reduced motion show the tile still.
+
+Cards are only the poster: name, year and score appear on focus or hover (and the
+site in the search, which mixes them), and the name takes the image's place if it
+never arrives. On computers the search
+answers while you type, from three letters and 0.8 s after the last one; the old
+results stay, dimmed, until the new ones come, and typing back to their search asks
+for nothing. Enter does not wait, and on finished results it searches again, in case
+a site had failed. On the TV the search waits for Done: with a remote every letter
+takes longer than that pause, and one search is over twenty requests, sixteen of them
+RaiPlay's.
 
 ### 10.4 Scroll the focus into view
 
@@ -646,8 +711,8 @@ Watching card uses `:focus-within`, because a selector list containing `:has()`
 is dropped whole by Chromium before 105. Focus changes are not animated
 (`transition: none`, §12.1). On the TV only the focused element is ever filled
 with the accent colour: primary buttons are neutral until focused (`tv.css`),
-the active season is a white chip and the chosen track carries a check mark, so
-exactly one element on screen reads as "selected by the remote". Sideways moves
+the active season is a white chip and the chosen menu option has accent-coloured
+text, so exactly one element on screen reads as "selected by the remote". Sideways moves
 stay in the focused row, so Right at the end of a row no longer jumps to the
 search button.
 
@@ -777,10 +842,12 @@ adopted. Appending a page still costs ~100 ms once per page.
 
 The player controls (Down from the progress bar) are Play/Pause, Audio,
 Subtitles and Next episode; Audio and Subtitles open a menu of the stream's
-tracks. The progress bar is the default focus and grows a scrubber thumb when
+tracks, right above their own button. Computers add, on the right, what a mouse
+needs and a remote already has: ten seconds back and forward, volume (also M), full
+screen (also F or a double click) and the time under the pointer on the progress bar. The progress bar is the default focus and grows a scrubber thumb when
 focused, so every focusable element in the player has visible feedback. No emoji
 are used anywhere in the UI; the icons are SVG files in `assets/img/vector/`,
-besides the score star and the menu check mark, which are text. Selection is
+besides the score star, which is text. Selection is
 stored as `PlayerPrefs` and applied to every title by `pick` in `player.js`;
 macOS uses the same player and the same menus, so both devices choose tracks
 identically. hls.js re-selects forced subtitles when the audio track changes;
@@ -812,7 +879,8 @@ these are the defaults of Amazon's Vega TV seek bar with a step factor of 2
 where the scrub started (`+30 s`, `−1:30`), not from the playing position,
 which keeps moving until the seek and made the label drift. The last 20 s of an
 episode (`watch::ending`, the margin after which Continue Watching moves on to
-the next episode) start the next one while playing, and `AppState::play` starts
+the next episode) start the next one while playing, announced on screen for the
+ten seconds before, and `AppState::play` starts
 every title at its Continue Watching position, so an episode or movie opened
 from its page or from Downloads resumes instead of restarting.
 
@@ -1209,7 +1277,7 @@ Samsung installs use no external tool on either.
 | 29  | Android: Back leaves the app                                 | Android 13+ back dispatch bypasses keys                                                                                                                             | `OnBackInvokedCallback` → `GoBack` key; the top of Home leaves it uncancelled                                  |
 | 30  | `$version…` unbound in the script                            | bash 3.2 reads the UTF-8 ellipsis into the name                                                                                                                     | write `${version}…`                                                                                            |
 | 31  | track menu stuck after Return on the TV                      | `document::eval` called from the remote's own key listener runs outside any Dioxus scope and panics                                                                 | focus through the device module, `web-sys` on the TV                                                           |
-| 32  | first key after opening a series is lost                     | the focus observer saw only added nodes, and _Play_ was still disabled                                                                                              | observe `disabled` too                                                                                         |
+| 32  | first key after opening a series is lost                     | the focus observer saw only added nodes, and _Play_ was still disabled                                                                                              | _Play_ is `aria-disabled`: it takes the focus before its episodes load                                         |
 | 33  | seek distance drifts while scrubbing                         | measured from the playing position, which keeps moving                                                                                                              | measure from where the scrub started                                                                           |
 | 34  | the updated Mac app reopens behind the other windows         | the old app spawned its own binary, which skipped LaunchServices and inherited the old `XPC_SERVICE_NAME`; any process with that name crashes once the job is gone  | wait for the old app to quit, then `open -n` without the XPC variables                                         |
 | 35  | the Windows app does not start on a clean PC                 | Rust's MSVC binaries load `vcruntime140.dll` by default                                                                                                             | link the C runtime statically (`+crt-static`)                                                                  |
@@ -1257,13 +1325,21 @@ Samsung installs use no external tool on either.
 | 77  | the browser skips an episode that shares its number          | the userscript took the next higher number, the apps the next (number, id)                                                                                          | the userscript orders episodes like the apps |
 | 78  | the first download after a launch fails now and then         | the launch cleanup read the work folders while deleting old ones, and could see a download that had just started                                                    | the folders to remove are listed before the app opens |
 | 79  | _Downloaded_ opens an empty Downloads screen                 | the file was found on disk (another Mac, or a list set aside) but this Mac has no record of it                                                                      | a file known only on disk is shown in Finder or Explorer |
-| 80  | offline, the search says _No results found_                  | every site failed, and the failures were only logged                                                                                                                | when every site fails, the search and the home page show the error |
+| 80  | offline, the search says _No results found_                  | every site failed, and the failures were only logged                                                                                                                | when a site fails and the others bring nothing, the search and Home show the error |
 | 81  | the Android TV sync token shows in `ps`                      | the installer passed it to `adb shell am start` as an argument                                                                                                      | the token goes in a randomly named file the TV deletes as it reads it |
 | 82  | a season finished in the browser stays in Continue Watching  | the watch page lists only its own season, so at a season's end the userscript found no next episode and wrote nothing                                               | the userscript loads the next season's page and queues its first episode, like the apps |
 | 83  | settings back to defaults after setting up a new Mac         | a missing `config.json` was written with the defaults, even when iCloud had simply not downloaded it yet                                                            | the app never writes `config.json`; without one it uses the defaults |
 | 84  | a giant play icon fills the Android TV player while it loads | Android's WebView paints its own 48 dp icon, stretched, on a `<video>` without a `poster`                                                                           | the player's `<video>` has a transparent `poster`                                                              |
 | 85  | a title page shows a small poster card, not a full image     | some titles come with only a vertical poster, and the page drew it as a card                                                                                        | the poster fills the hero's height at the right edge and fades into the blurred art                            |
 | 86  | AnimeUnity's search, episodes and playback answer 404        | the site was rebuilt: new addresses, no login, and the Italian dub is a version of the title, no longer a title of its own                                          | read the new `/api`; a dub is listed as _Title (ITA)_, with an id of its own (`DUBBED_IDS`)                    |
+| 87  | an old Continue Watching item loses its image                | the image's full address is saved, and the site moves to a new domain every week or two; the old ones stop answering                                                | `moved_image` shows the same file from the site's current domain; what is saved stays as it was               |
+| 88  | desktop: moving a row acts as if Home were back at the top   | Dioxus sends every desktop event as bubbling, `scroll` too, so a row's scroll also ran the page's handler                                                           | the row's `onscroll` calls `stop_propagation`                                                                 |
+| 89  | turning the slideshow fast leaves another title's image      | the old image stayed under the new one until it loaded, and for good when the site refused it after many quick requests                                             | the old image stays only under one that is already loaded; the title's blurred poster covers the wait         |
+| 90  | the pointer never hides over the video                       | Chromium skips the end of an animation that paints nothing, so `cursor` in keyframes stays as it was                                                                | the end of the controls' fade (`animationend`) sets `idle`, which hides the pointer; `wake` clears it       |
+| 91  | the controls cover the subtitles                             | the browser draws them at the bottom of the video, where the controls are                                                                                           | they move up (`::-webkit-media-text-track-container`) until the controls fade (`idle`)                         |
+| 92  | macOS: a row jumps back a little after its arrows move it    | the arrows stopped between two cards and WebKit applies `scroll-snap` again on the next layout change, 69 px away                                                  | no `scroll-snap`; the arrows stop on a card (`turn_row.js`)                                                   |
+| 93  | the posters of Aurora's titles take 8 to 12 s                | its image service answers with the original format, PNG files of up to 1.2 MB at 600 px                                                                             | `toFormat: webp` in the request: 42 KB, 1.3 to 1.5 s                                                          |
+| 94  | macOS: every poster is fetched at once, lazy or not          | WebKit starts the download as soon as `src` is set, and Dioxus sets the attributes in the order they are written                                                   | `loading` and `fetchpriority` go before `src`                                                                 |
 
 ---
 
@@ -1276,7 +1352,8 @@ Samsung installs use no external tool on either.
 - The TV app is standalone: providers, playback and sync run on the TV (§9).
 - Signed `.wgt` installs, the **StreamVault tile with its logo appears in Smart
   Hub**, and the whole flow works with the remote, verified on the TV over
-  DevTools: Home (Continue Watching + catalogue with infinite paging), search
+  DevTools: Home (Continue Watching + catalogue with infinite paging, before it
+  had rows and a slideshow), search
   with the TV keyboard, movie and series details (seasons, episodes), playback
   with seek / pause / _Next episode_, resume from Continue Watching, Return
   history with focus restore, exit from Home, error state with Retry.

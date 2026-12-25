@@ -21,7 +21,7 @@ use reqwest::header::REFERER;
 use reqwest::{Client, IntoUrl, RequestBuilder, Response, Url};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use streaming_community::StreamingCommunity;
@@ -83,10 +83,16 @@ pub trait Provider {
         } else {
             self.seasons(entry).await?
         };
-        Ok(Details {
-            entry: entry.clone(),
-            seasons,
-        })
+        let mut entry = entry.clone();
+        for image in [&mut entry.image_url, &mut entry.backdrop_url]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(moved) = self.moved_image(image) {
+                *image = moved;
+            }
+        }
+        Ok(Details { entry, seasons })
     }
     async fn episodes(&self, entry: &MediaEntry, season: u32) -> ProviderResult<Vec<Episode>>;
     async fn stream(
@@ -95,11 +101,17 @@ pub trait Provider {
         season: Option<u32>,
         episode: Option<&Episode>,
     ) -> ProviderResult<StreamUrl>;
-    async fn catalog(&self) -> ProviderResult<Vec<MediaEntry>> {
+    async fn catalog(&self) -> ProviderResult<Vec<Shelf>> {
         Ok(Vec::new())
     }
-    async fn catalog_more(&self) -> ProviderResult<Vec<MediaEntry>> {
+    async fn catalog_more(&self) -> ProviderResult<Vec<Shelf>> {
         Ok(Vec::new())
+    }
+    async fn browse(&self, _page: &Page) -> ProviderResult<(Vec<MediaEntry>, Option<Page>)> {
+        Ok((Vec::new(), None))
+    }
+    fn moved_image(&self, _url: &str) -> Option<String> {
+        None
     }
 }
 
@@ -154,69 +166,71 @@ impl Providers {
     }
 
     pub async fn search(&self, query: &str) -> ProviderResult<Vec<MediaEntry>> {
-        self.gather("search", |p| async move { p.search(query).await })
-            .await
+        self.gather("search", |index, p| async move {
+            Ok(tag(index, p.name(), p.search(query).await?).collect())
+        })
+        .await
     }
 
-    pub async fn catalog(&self) -> ProviderResult<Vec<MediaEntry>> {
-        self.gather("catalog", |p| async move { p.catalog().await })
-            .await
+    pub async fn catalog(&self) -> ProviderResult<Vec<Shelf>> {
+        self.gather("catalog", |index, p| async move {
+            Ok(tag_shelves(index, p.name(), p.catalog().await?).collect())
+        })
+        .await
     }
 
-    pub async fn catalog_more(&self, seen: &mut HashSet<(usize, u64)>) -> Option<Vec<MediaEntry>> {
-        loop {
-            let mut fresh = Vec::new();
-            let mut exhausted = true;
-            let mut failed = false;
-            for (index, provider) in self.0.iter().enumerate() {
-                match provider.catalog_more().await {
-                    Ok(batch) => {
-                        exhausted &= batch.is_empty();
-                        fresh.extend(
-                            tag(index, provider.name(), batch).filter(|e| seen.insert(e.key())),
-                        );
-                    }
-                    Err(e) => {
-                        warn!("{} catalog page failed: {e}", provider.name());
-                        failed = true;
-                    }
-                }
-            }
-            if failed || !fresh.is_empty() {
-                return Some(fresh);
-            }
-            if exhausted {
-                return None;
-            }
-        }
+    pub async fn catalog_more(&self) -> ProviderResult<Vec<Shelf>> {
+        self.gather("catalog page", |index, p| async move {
+            Ok(tag_shelves(index, p.name(), p.catalog_more().await?).collect())
+        })
+        .await
     }
 
-    async fn gather<F, Fut>(&self, action: &'static str, call: F) -> ProviderResult<Vec<MediaEntry>>
+    pub async fn browse(
+        &self,
+        like: &MediaEntry,
+        page: &Page,
+    ) -> ProviderResult<(Vec<MediaEntry>, Option<Page>)> {
+        let (fresh, next) = self.get(like)?.browse(page).await?;
+        Ok((
+            tag(like.provider, &like.provider_name, fresh).collect(),
+            next,
+        ))
+    }
+
+    pub fn moved_image(&self, provider: usize, url: &str) -> Option<String> {
+        self.0.get(provider)?.moved_image(url)
+    }
+
+    async fn gather<T, F, Fut>(&self, action: &'static str, call: F) -> ProviderResult<Vec<T>>
     where
-        F: Fn(Arc<dyn Provider>) -> Fut,
-        Fut: Future<Output = ProviderResult<Vec<MediaEntry>>>,
+        F: Fn(usize, Arc<dyn Provider>) -> Fut,
+        Fut: Future<Output = ProviderResult<Vec<T>>>,
     {
         let requests = self.0.iter().enumerate().map(|(index, provider)| {
             let name = provider.name();
-            let request = call(provider.clone());
+            let request = call(index, provider.clone());
             async move {
                 request
                     .await
-                    .map(|entries| tag(index, name, entries).collect::<Vec<_>>())
                     .inspect_err(|e| warn!("{name} {action} failed: {e}"))
             }
         });
-        let (mut found, mut failure) = (Vec::new(), None);
-        for result in join_all(requests).await {
-            match result {
-                Ok(entries) => found.push(entries),
-                Err(e) => failure = Some(e),
-            }
+        merge(join_all(requests).await)
+    }
+}
+
+fn merge<T>(results: Vec<ProviderResult<Vec<T>>>) -> ProviderResult<Vec<T>> {
+    let (mut found, mut failure) = (Vec::new(), None);
+    for result in results {
+        match result {
+            Ok(batch) => found.extend(batch),
+            Err(e) => failure = Some(e),
         }
-        match failure {
-            Some(e) if found.is_empty() => Err(e),
-            _ => Ok(found.concat()),
-        }
+    }
+    match failure {
+        Some(e) if found.is_empty() => Err(e),
+        _ => Ok(found),
     }
 }
 
@@ -225,6 +239,13 @@ fn tag(index: usize, name: &str, entries: Vec<MediaEntry>) -> impl Iterator<Item
         provider: index,
         provider_name: name.to_owned(),
         ..entry
+    })
+}
+
+fn tag_shelves(index: usize, name: &str, shelves: Vec<Shelf>) -> impl Iterator<Item = Shelf> {
+    shelves.into_iter().map(move |shelf| Shelf {
+        entries: tag(index, name, shelf.entries).collect(),
+        ..shelf
     })
 }
 
@@ -324,6 +345,11 @@ fn domain(domains: &Domains, key: &str) -> String {
         .get(key)
         .map(|d| d.full_url.trim_end_matches('/').to_owned())
         .unwrap_or_default()
+}
+
+fn subdomain(base: &str, name: &str) -> String {
+    base.replacen("://www.", "://", 1)
+        .replacen("://", &format!("://{name}."), 1)
 }
 
 fn items(value: &Value) -> impl Iterator<Item = &Value> {
@@ -483,8 +509,16 @@ mod tests {
         ) -> ProviderResult<StreamUrl> {
             Err(ProviderError::StreamExtraction("fake".into()))
         }
-        async fn catalog_more(&self) -> ProviderResult<Vec<MediaEntry>> {
-            self.next()
+        async fn catalog_more(&self) -> ProviderResult<Vec<Shelf>> {
+            let entries = self.next()?;
+            Ok(if entries.is_empty() {
+                Vec::new()
+            } else {
+                vec![Shelf {
+                    entries,
+                    ..Shelf::default()
+                }]
+            })
         }
     }
 
@@ -598,38 +632,29 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].key(), (1, 7));
         assert_eq!(found[0].provider_name, "B");
-        let down = Providers(vec![fake("A", vec![failure()]), fake("B", vec![failure()])].into());
-        assert!(matches!(
-            down.search("q").await,
-            Err(ProviderError::Network(_))
-        ));
+        for other in [failure(), Ok(Vec::new())] {
+            let down = Providers(vec![fake("A", vec![failure()]), fake("B", vec![other])].into());
+            assert!(matches!(
+                down.search("q").await,
+                Err(ProviderError::Network(_))
+            ));
+        }
         assert_eq!(Providers(Vec::new().into()).catalog().await.unwrap(), []);
     }
 
     #[tokio::test]
-    async fn catalog_more_skips_duplicate_pages() {
+    async fn catalog_more_ends_only_when_every_provider_is_exhausted() {
         let providers = Providers(
-            vec![fake(
-                "A",
-                vec![Ok(vec![entry(1)]), Ok(vec![entry(1), entry(2)])],
-            )]
+            vec![
+                fake("A", vec![]),
+                fake("B", vec![Ok(vec![entry(7)]), failure()]),
+            ]
             .into(),
         );
-        let mut seen = HashSet::from([(0, 1)]);
-        let fresh = providers.catalog_more(&mut seen).await.unwrap();
-        assert_eq!(fresh.iter().map(|e| e.id).collect::<Vec<_>>(), [2]);
-    }
-
-    #[tokio::test]
-    async fn catalog_more_ends_only_when_every_provider_is_exhausted() {
-        let done = Providers(vec![fake("A", vec![])].into());
-        assert!(done.catalog_more(&mut HashSet::new()).await.is_none());
-        let broken = Providers(vec![fake("A", vec![failure()])].into());
-        assert_eq!(
-            broken.catalog_more(&mut HashSet::new()).await,
-            Some(Vec::new())
-        );
-        assert!(broken.catalog_more(&mut HashSet::new()).await.is_none());
+        let shelves = providers.catalog_more().await.unwrap();
+        assert_eq!(shelves[0].entries[0].key(), (1, 7));
+        assert!(providers.catalog_more().await.is_err());
+        assert_eq!(providers.catalog_more().await.unwrap(), []);
     }
 
     #[test]
@@ -681,9 +706,9 @@ mod tests {
             let _ = socket.read(&mut [0; 4096]).await;
             socket.write_all(redirect.as_bytes()).await.unwrap();
         });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let down = format!("http://{}/", closed.local_addr().unwrap());
-        drop(closed);
+        let silent = tokio::net::TcpSocket::new_v4().unwrap();
+        silent.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let down = format!("http://{}/", silent.local_addr().unwrap());
         let mut domains = Domains::from([
             ("moved".into(), Domain { full_url: old }),
             (

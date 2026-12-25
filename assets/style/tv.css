@@ -3,8 +3,18 @@
 }
 
 .back-button,
+.shelf-arrow,
+.player-volume,
+#control-rewind,
+#control-forward,
 #control-fullscreen {
   display: none;
+}
+
+.toast {
+  right: var(--gutter);
+  left: auto;
+  transform: none;
 }
 
 .season-chips {
@@ -17,4 +27,22 @@
 .btn-accent:not(:focus-visible) {
   color: var(--text);
   background: var(--control);
+}
+
+.sheen::after {
+  animation: none;
+}
+
+.billboard-art.current {
+  animation: billboard-fade 0.5s ease both;
+}
+
+.billboard-art.leaving,
+.catalog-view,
+.details {
+  animation: none;
+}
+
+.app:not(.scrolled) .billboard:has(:focus-visible) .billboard-thumb::after {
+  animation-play-state: running;
 }

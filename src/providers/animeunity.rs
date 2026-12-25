@@ -1,7 +1,7 @@
 use super::streaming_community::data_page;
 use super::{
     Episode, EpisodeOrder, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult,
-    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, uint,
+    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, subdomain, uint,
 };
 use async_trait::async_trait;
 use futures::future::try_join_all;
@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 const DUBBED_IDS: u64 = 1 << 32;
 const MAX_EPISODE_TABS: usize = 100;
+const IMAGES_HOST: &str = "https://img.animeunity.";
 
 pub struct AnimeUnity {
     client: Http,
@@ -176,6 +177,11 @@ impl Provider for AnimeUnity {
         })
         .await
     }
+
+    fn moved_image(&self, url: &str) -> Option<String> {
+        let (_, path) = url.strip_prefix(IMAGES_HOST)?.split_once('/')?;
+        Some(format!("{}/{path}", subdomain(&self.base, "img")))
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +202,22 @@ mod tests {
             slug: "naruto".into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn saved_images_follow_the_site_to_its_new_domain() {
+        let saved = MediaEntry {
+            image_url: Some("https://img.animeunity.old/anime/n.jpg".into()),
+            backdrop_url: Some("https://elsewhere/anime/n.jpg".into()),
+            ..Default::default()
+        };
+        let site = site("https://www.animeunity.new".into());
+        let entry = site.details(&saved).await.unwrap().entry;
+        assert_eq!(
+            entry.image_url.as_deref(),
+            Some("https://img.animeunity.new/anime/n.jpg")
+        );
+        assert_eq!(entry.backdrop_url, saved.backdrop_url);
     }
 
     #[tokio::test]

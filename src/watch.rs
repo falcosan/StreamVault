@@ -54,6 +54,10 @@ pub fn resume_time(
         .map_or(0.0, |item| item.current_time)
 }
 
+pub fn find<'a>(items: &'a [WatchItem], entry: &MediaEntry) -> Option<&'a WatchItem> {
+    items.iter().find(|item| item.entry.key() == entry.key())
+}
+
 pub fn upsert(items: &mut Vec<WatchItem>, item: WatchItem) {
     remove(items, item.entry.key());
     items.insert(0, item);

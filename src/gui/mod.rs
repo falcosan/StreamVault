@@ -1,10 +1,14 @@
+mod billboard;
+mod category_view;
 mod details_view;
 mod home_view;
 mod navbar;
 mod player_view;
 pub mod poster;
 mod search_view;
+mod shelf;
 
+pub use category_view::CategoryView;
 pub use details_view::DetailsView;
 pub use home_view::HomeView;
 pub use navbar::Navbar;

@@ -15,12 +15,15 @@ const MEDIA_KEYS: [&str; 6] = [
     "MediaRewind",
     "MediaFastForward",
 ];
-const FOCUSABLE: &str = "button:not([disabled]), input[type='range']:not([disabled])";
+const FOCUSABLE: &str =
+    "button:not([disabled]):not([tabindex='-1']), input[type='range']:not([disabled])";
 const RESTORABLE: &str = "[data-focus]";
 const EDITABLE: &str = "input:not([type='range'])";
 const CONTENT: &str = ".content";
-const GROUP: &str = "[role='group']";
-const SELECTED: &str = "[aria-pressed='true']";
+const NAVBAR: &str = ".navbar";
+const GROUP: &str = "[role='group'], .hero-actions";
+const SELECTED: &str = "[aria-pressed='true'], .hero-play";
+const ROW_WEIGHT: f64 = 20.0;
 
 #[wasm_bindgen]
 extern "C" {
@@ -92,32 +95,33 @@ struct Rect {
 }
 
 impl Rect {
+    fn of(element: &Element) -> Self {
+        let bounds = element.get_bounding_client_rect();
+        Self {
+            left: bounds.left(),
+            top: bounds.top(),
+            right: bounds.right(),
+            bottom: bounds.bottom(),
+        }
+    }
+
     fn center(&self) -> (f64, f64) {
         (
             (self.left + self.right) / 2.0,
             (self.top + self.bottom) / 2.0,
         )
     }
-
-    fn intersects(&self, other: &Rect) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
-    }
 }
 
 struct Rank {
-    misaligned: bool,
     distance: f64,
     offset: f64,
 }
 
 impl Rank {
     fn compare(&self, other: &Rank) -> Ordering {
-        self.misaligned
-            .cmp(&other.misaligned)
-            .then(self.distance.total_cmp(&other.distance))
+        self.distance
+            .total_cmp(&other.distance)
             .then(self.offset.total_cmp(&other.offset))
     }
 }
@@ -147,22 +151,17 @@ fn rank(direction: Direction, from: Rect, to: Rect) -> Option<Rank> {
         Direction::Right => (tx - fx, ty - fy, to.left - from.right, vertical),
     };
     let sideways = matches!(direction, Direction::Left | Direction::Right);
-    if along <= 1.0 || (sideways && cross > 0.0) {
+    if along <= 1.0 || (cross > 0.0 && (sideways || gap < 0.0)) {
         return None;
     }
-    let primary = if from.intersects(&to) {
-        along
-    } else {
-        gap.max(0.0)
-    };
+    let primary = if gap < 0.0 { along } else { gap };
     Some(Rank {
-        misaligned: cross > 0.0,
-        distance: primary * 2.0 + cross,
+        distance: primary * ROW_WEIGHT + cross,
         offset: offset.abs(),
     })
 }
 
-pub fn install(mut handle: impl FnMut(Key) -> bool + 'static) {
+pub fn install(mut handle: impl FnMut(Key, bool) -> bool + 'static) {
     for name in MEDIA_KEYS {
         let _ = register_key(name);
     }
@@ -174,7 +173,7 @@ pub fn install(mut handle: impl FnMut(Key) -> bool + 'static) {
             return;
         };
         PENDING.set(None);
-        if handle(key) {
+        if handle(key, event.repeat()) {
             event.prevent_default();
             event.stop_propagation();
         }
@@ -196,21 +195,23 @@ pub fn install(mut handle: impl FnMut(Key) -> bool + 'static) {
         let options = MutationObserverInit::new();
         options.set_child_list(true);
         options.set_subtree(true);
-        options.set_attribute_filter(&JsValue::from(vec![JsValue::from_str("disabled")]));
         let _ = observer.observe_with_options(&body, &options);
     }
     settle.forget();
 }
 
 pub fn navigate(direction: Direction) -> bool {
-    navigate_in(direction, ":root")
+    let sideways = matches!(direction, Direction::Left | Direction::Right);
+    let scope = if sideways && is_focused(".navbar *") {
+        NAVBAR
+    } else {
+        ":root"
+    };
+    navigate_in(direction, scope)
 }
 
 pub fn navigate_in(direction: Direction, scope: &str) -> bool {
-    let Some(document) = document() else {
-        return false;
-    };
-    let Some(root) = document.query_selector(scope).ok().flatten() else {
+    let (Some(document), Some(root)) = (document(), find(scope)) else {
         return false;
     };
     let candidates = focusables(&root);
@@ -219,11 +220,15 @@ pub fn navigate_in(direction: Direction, scope: &str) -> bool {
             .iter()
             .position(|(element, _)| *element == active)
     });
+    let navbar =
+        find(NAVBAR).filter(|navbar| !navbar.contains(document.active_element().as_deref()));
     let target = match current {
         Some(index) => nearest(
             direction,
             candidates[index].1,
-            candidates.iter().map(|(_, rect)| *rect),
+            candidates
+                .iter()
+                .map(|(element, rect)| reach(element, *rect, navbar.as_ref())),
         )
         .map(|i| entry(&candidates[index].0, candidates[i].0.clone())),
         None => root
@@ -239,11 +244,15 @@ pub fn activate() -> bool {
     focused().inspect(HtmlElement::click).is_some()
 }
 
-pub fn focus(selector: &str) -> bool {
-    document()
-        .and_then(|document| document.query_selector(selector).ok().flatten())
-        .inspect(reveal)
+pub fn press(selector: &str) -> bool {
+    find(selector)
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+        .inspect(HtmlElement::click)
         .is_some()
+}
+
+pub fn focus(selector: &str) -> bool {
+    find(selector).inspect(reveal).is_some()
 }
 
 pub fn blur() {
@@ -269,9 +278,7 @@ pub fn restore(key: Option<String>) {
 }
 
 pub fn back_to_top() -> bool {
-    let Some(content) =
-        document().and_then(|document| document.query_selector(CONTENT).ok().flatten())
-    else {
+    let Some(content) = find(CONTENT) else {
         return false;
     };
     if content.scroll_top() <= 0 {
@@ -292,18 +299,15 @@ pub fn exit() -> bool {
 }
 
 fn settle() {
-    let Some(document) = document() else {
-        return;
-    };
     if let Some(key) = PENDING.with_borrow(Clone::clone)
-        && let Ok(Some(target)) = document.query_selector(&format!("[data-focus=\"{key}\"]"))
+        && let Some(target) = find(&format!("[data-focus=\"{key}\"]"))
     {
         PENDING.set(None);
         reveal(&target);
         return;
     }
     if focused().is_none()
-        && let Ok(Some(target)) = document.query_selector(RESTORABLE)
+        && let Some(target) = find(RESTORABLE)
     {
         reveal(&target);
     }
@@ -327,6 +331,10 @@ fn document() -> Option<Document> {
     web_sys::window()?.document()
 }
 
+fn find(selector: &str) -> Option<Element> {
+    document()?.query_selector(selector).ok().flatten()
+}
+
 fn focused() -> Option<HtmlElement> {
     let document = document()?;
     let active = document.active_element()?;
@@ -336,6 +344,18 @@ fn focused() -> Option<HtmlElement> {
     active.dyn_into().ok()
 }
 
+fn reach(element: &Element, rect: Rect, navbar: Option<&Element>) -> Rect {
+    if navbar.is_none_or(|navbar| !navbar.contains(Some(element))) {
+        return rect;
+    }
+    let scrolled = find(CONTENT).map_or(0.0, |content| f64::from(content.scroll_top()));
+    Rect {
+        top: rect.top - scrolled,
+        bottom: rect.bottom - scrolled,
+        ..rect
+    }
+}
+
 fn focusables(root: &Element) -> Vec<(Element, Rect)> {
     let Ok(nodes) = root.query_selector_all(FOCUSABLE) else {
         return Vec::new();
@@ -343,14 +363,8 @@ fn focusables(root: &Element) -> Vec<(Element, Rect)> {
     (0..nodes.length())
         .filter_map(|i| nodes.item(i)?.dyn_into::<Element>().ok())
         .filter_map(|element| {
-            let bounds = element.get_bounding_client_rect();
-            let rect = Rect {
-                left: bounds.left(),
-                top: bounds.top(),
-                right: bounds.right(),
-                bottom: bounds.bottom(),
-            };
-            (bounds.width() > 0.0 && bounds.height() > 0.0).then_some((element, rect))
+            let rect = Rect::of(&element);
+            (rect.right > rect.left && rect.bottom > rect.top).then_some((element, rect))
         })
         .collect()
 }
@@ -362,9 +376,7 @@ fn reveal(target: &Element) {
     let focus = FocusOptions::new();
     focus.set_prevent_scroll(true);
     let _ = element.focus_with_options(&focus);
-    let content_at_top = document()
-        .and_then(|document| document.query_selector(CONTENT).ok().flatten())
-        .filter(|content| shown_from_top(content, target));
+    let content_at_top = find(CONTENT).filter(|content| shown_from_top(content, target));
     if let Some(content) = &content_at_top {
         let options = ScrollToOptions::new();
         options.set_top(0.0);
@@ -451,6 +463,21 @@ mod tests {
     }
 
     #[test]
+    fn a_short_row_is_not_skipped() {
+        let search = rect(863.0, 10.0, 899.0, 46.0);
+        let play = rect(34.0, 340.0, 170.0, 382.0);
+        let saved = rect(33.0, 470.0, 303.0, 622.0);
+        let fifth_card = rect(732.0, 700.0, 906.0, 961.0);
+        let below = |from| nearest(Direction::Down, from, [fifth_card, saved, play]);
+        assert_eq!(below(search), Some(2));
+        assert_eq!(below(play), Some(1));
+        assert_eq!(
+            nearest(Direction::Up, fifth_card, [search, play, saved]),
+            Some(2)
+        );
+    }
+
+    #[test]
     fn sideways_moves_stay_in_the_row() {
         let last_poster = rect(769.0, 72.0, 940.0, 329.0);
         let search = rect(905.0, 12.0, 937.0, 44.0);
@@ -473,6 +500,10 @@ mod tests {
             Some(1)
         );
         assert_eq!(nearest(Direction::Up, card, [nav_link, remove]), Some(1));
-        assert_eq!(nearest(Direction::Down, remove, [card, next_card]), Some(0));
+        let next_remove = rect(562.0, 150.0, 586.0, 174.0);
+        assert_eq!(
+            nearest(Direction::Down, remove, [next_remove, next_card, card]),
+            Some(2)
+        );
     }
 }

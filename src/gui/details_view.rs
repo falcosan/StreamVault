@@ -1,10 +1,10 @@
-use super::poster::{badge, format_score, poster_color};
+use super::poster::{Art, Facts, FadeIn, still};
 use super::{BackButton, PLAY_ICON};
 use crate::app::AppState;
 use crate::i18n::{Text, text};
 use crate::platform::EntryActions;
 use crate::providers::{Episode, MediaEntry};
-use crate::watch::{WatchItem, first_episode};
+use crate::watch::{self, WatchItem, first_episode};
 use dioxus::prelude::*;
 
 const SKELETON_ROWS: usize = 3;
@@ -14,53 +14,34 @@ pub fn DetailsView(entry: MediaEntry) -> Element {
     let app = use_context::<AppState>();
     let t = text();
     let movie = entry.is_movie();
-    let (tone, label) = badge(t, &entry);
-    let score = entry.score.as_deref().map(|score| format_score(t, score));
     let seasons = app.details.seasons.read().len();
     let loading_title = seasons == 0 && *app.details.loading.read();
-    let resume = app
-        .watch
-        .read()
-        .iter()
-        .find(|item| item.entry.key() == entry.key())
-        .cloned();
-    let art = entry
-        .backdrop_url
-        .clone()
-        .or_else(|| entry.image_url.clone());
+    let resume = watch::find(&app.watch.read(), &entry).cloned();
+    let art = still(&entry, None).map(String::from);
     let poster = entry
         .image_url
         .clone()
         .filter(|_| entry.backdrop_url.is_none());
-    let color = poster_color(&entry.name);
 
     rsx! {
         div { class: if movie { "details movie" } else { "details" },
             section {
                 class: if poster.is_some() { "hero ambient" } else { "hero" },
-                style: "background-color: {color};",
                 if let Some(url) = art {
-                    img { class: "hero-art", src: "{url}", alt: "" }
+                    FadeIn { class: "hero-art", url }
                 }
                 BackButton {}
                 div { class: "hero-content",
-                    h1 { class: "hero-title", "{entry.name}" }
-                    div { class: "hero-meta",
-                        span { class: "badge {tone}", "{label}" }
-                        if let Some(year) = &entry.year {
-                            span { class: "hero-fact", "{year}" }
-                        }
-                        if let Some(score) = score {
-                            span { class: "hero-fact hero-score", "★ {score}" }
-                        }
+                    HeroTitle { entry: entry.clone() }
+                    Facts { entry: entry.clone(),
                         if seasons > 0 {
-                            span { class: "hero-fact", "{(t.season_count)(seasons)}" }
+                            span { "{(t.season_count)(seasons)}" }
                         } else if loading_title && !movie {
-                            span { class: "hero-fact", aria_hidden: true,
+                            span { aria_hidden: true,
                                 span { class: "skeleton-line inline skeleton" }
                             }
                         }
-                        span { class: "hero-fact", "{entry.provider_name}" }
+                        span { "{entry.provider_name}" }
                     }
                     if let Some(description) = &entry.description {
                         p { class: "hero-desc", "{description}" }
@@ -73,9 +54,18 @@ pub fn DetailsView(entry: MediaEntry) -> Element {
                         }
                     }
                     div { class: "hero-actions",
-                        PlayButton { entry: entry.clone(), resume: resume.clone() }
-                        if movie {
-                            EntryActions { entry: entry.clone(), season: None, episode: None }
+                        if entry.coming_soon {
+                            button {
+                                class: "hero-soon",
+                                "data-focus": "play",
+                                aria_disabled: true,
+                                "{t.coming_soon}"
+                            }
+                        } else {
+                            PlayButton { entry: entry.clone(), resume: resume.clone() }
+                            if movie {
+                                EntryActions { entry: entry.clone(), season: None, episode: None }
+                            }
                         }
                     }
                     if let Some(item) = resume.as_ref().filter(|item| item.started()) {
@@ -83,11 +73,33 @@ pub fn DetailsView(entry: MediaEntry) -> Element {
                     }
                 }
                 if let Some(url) = &poster {
-                    img { class: "hero-poster", src: "{url}", alt: "" }
+                    FadeIn { class: "hero-poster", url }
                 }
             }
             if !movie {
                 Episodes { entry, resume }
+            }
+        }
+    }
+}
+
+#[component]
+pub(super) fn HeroTitle(entry: MediaEntry) -> Element {
+    let mut missing = use_signal(|| None);
+    let logo = entry
+        .logo_url
+        .filter(|url| missing.read().as_ref() != Some(url));
+    rsx! {
+        h1 { class: "hero-title",
+            if let Some(url) = logo {
+                FadeIn {
+                    class: "hero-logo",
+                    url: url.clone(),
+                    alt: entry.name,
+                    onerror: move |()| missing.set(Some(url.clone())),
+                }
+            } else {
+                "{entry.name}"
             }
         }
     }
@@ -106,11 +118,12 @@ fn PlayButton(entry: MediaEntry, resume: Option<WatchItem>) -> Element {
         button {
             class: "btn-accent hero-play",
             "data-focus": "play",
-            disabled: !ready,
+            aria_disabled: !ready,
             onclick: move |_| match (&resume, &first) {
                 (Some(item), _) => app.resume(item.clone()),
                 (None, Some((season, episode))) => app.play_episode(*season, episode.clone()),
-                (None, None) => app.play(entry.clone(), None, None),
+                (None, None) if ready => app.play(entry.clone(), None, None),
+                (None, None) => {}
             },
             span { class: "play-icon", dangerous_inner_html: PLAY_ICON }
             "{label}"
@@ -120,16 +133,19 @@ fn PlayButton(entry: MediaEntry, resume: Option<WatchItem>) -> Element {
 
 #[component]
 fn Resume(item: WatchItem) -> Element {
-    let left = (item.duration - item.current_time).max(0.0);
-    let minutes = (left / 60.0).ceil() as u32;
     rsx! {
         div { class: "resume",
             div { class: "resume-bar",
                 span { style: "width: {item.progress_pct():.1}%;" }
             }
-            span { "{(text().time_left)(&runtime(minutes))}" }
+            span { "{time_left(&item)}" }
         }
     }
+}
+
+pub(super) fn time_left(item: &WatchItem) -> String {
+    let left = (item.duration - item.current_time).max(0.0);
+    (text().time_left)(&runtime((left / 60.0).ceil() as u32))
 }
 
 #[component]
@@ -229,10 +245,9 @@ fn EpisodeRow(entry: MediaEntry, season: u32, episode: Episode, progress: Option
                 aria_label: (t.play_episode)(&number, &title),
                 onclick: move |_| app.play_episode(season, play.clone()),
                 span { class: "episode-thumb",
+                    span { class: "episode-fallback", "{number}" }
                     if let Some(url) = &episode.image_url {
-                        img { src: "{url}", alt: "", loading: "lazy" }
-                    } else {
-                        span { class: "episode-fallback", "{number}" }
+                        Art { url }
                     }
                     span { class: "episode-play", dangerous_inner_html: PLAY_ICON }
                     if let Some(progress) = progress {
@@ -254,7 +269,7 @@ fn EpisodeRow(entry: MediaEntry, season: u32, episode: Episode, progress: Option
     }
 }
 
-fn play_action(
+pub(super) fn play_action(
     t: &Text,
     movie: bool,
     resume: Option<&WatchItem>,

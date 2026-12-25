@@ -1,10 +1,10 @@
-use crate::gui::{CLOSE_ICON, DetailsView, HomeView, Navbar, PlayerView, SearchView};
+use crate::gui::{CLOSE_ICON, CategoryView, DetailsView, HomeView, Navbar, PlayerView, SearchView};
 use crate::i18n::{Lang, text};
 use crate::platform::{self, Device};
 use crate::player::Player;
 use crate::prefs::PlayerPrefs;
 use crate::providers::{
-    Episode, MediaEntry, Provider, ProviderResult, Providers, StreamUrl, next_episode,
+    Episode, MediaEntry, Provider, ProviderResult, Providers, Shelf, StreamUrl, next_episode,
 };
 use crate::search;
 use crate::sync::{self, Replica};
@@ -13,7 +13,7 @@ use crate::watch::{self, WatchItem};
 use dioxus::core::{Task, spawn_forever};
 use dioxus::prelude::*;
 use futures::future::{FutureExt, LocalBoxFuture, Shared};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::PathBuf;
@@ -22,12 +22,18 @@ use std::time::Duration;
 
 pub const CSS: &str = include_str!("../assets/style/style.css");
 const LOAD_MORE_THRESHOLD: f64 = 1200.0;
-const STATE_RETRY: Duration = Duration::from_secs(10);
+const SCROLLED_AFTER: f64 = 24.0;
+const RETRY_PAUSE: Duration = Duration::from_secs(10);
+const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+const PERSISTENCE: usize = 12;
+const TYPING_PAUSE: Duration = Duration::from_millis(800);
+const TYPED_ENOUGH: usize = 3;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Screen {
     #[default]
     Home,
+    Category(usize),
     Search,
     Details,
     Player,
@@ -50,6 +56,7 @@ pub struct Playback {
     pub url: Option<String>,
     pub file: Option<PathBuf>,
     pub subtitles: Vec<Subtitle>,
+    pub failed: Option<String>,
 }
 
 impl Playback {
@@ -67,6 +74,7 @@ impl Playback {
             url: None,
             file: None,
             subtitles: Vec::new(),
+            failed: None,
         }
     }
 
@@ -79,8 +87,12 @@ impl Playback {
             .collect()
     }
 
-    pub fn title(&self) -> String {
-        self.entry.title(self.season, self.episode.as_ref())
+    fn reached(&self, time: f64) -> f64 {
+        if time > 0.0 { time } else { self.start }
+    }
+
+    fn lacks_episode(&self) -> bool {
+        self.episode.is_none() && !self.entry.is_movie()
     }
 
     fn at(&self, current_time: f64, duration: f64) -> WatchItem {
@@ -94,13 +106,15 @@ impl Playback {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Catalog {
-    pub items: Signal<Vec<MediaEntry>>,
+    pub shelves: Signal<Vec<Shelf>>,
+    pub slide: Signal<i32>,
     pub loading: Signal<bool>,
     pub loading_more: Signal<bool>,
+    pub offsets: CopyValue<HashMap<String, f64>>,
     done: CopyValue<bool>,
-    scroll: CopyValue<f64>,
+    scrolled: Signal<bool>,
     task: CopyValue<Option<Task>>,
 }
 
@@ -109,7 +123,47 @@ pub struct Search {
     pub query: Signal<String>,
     pub results: Signal<Vec<MediaEntry>>,
     pub busy: Signal<bool>,
+    pub asked: CopyValue<String>,
+    answered: CopyValue<String>,
+    waiting: CopyValue<bool>,
     task: CopyValue<Option<Task>>,
+}
+
+impl Search {
+    fn look_up(self, query: &str, at_least: usize, now: bool) -> Lookup {
+        if query != *self.asked.peek() {
+            self.give_up();
+        }
+        let hurried = now && (*self.waiting.peek() || !*self.busy.peek());
+        if query.chars().count() < at_least {
+            Lookup::Ignore
+        } else if hurried || query != *self.asked.peek() {
+            Lookup::Ask
+        } else {
+            Lookup::Show
+        }
+    }
+
+    fn start(mut self, query: String) {
+        self.asked.set(query);
+        self.waiting.set(true);
+        self.busy.set(true);
+    }
+
+    fn answer(mut self, query: String, found: Vec<MediaEntry>) {
+        self.asked.set(query.clone());
+        self.answered.set(query);
+        self.results.set(found);
+        self.busy.set(false);
+    }
+
+    fn give_up(mut self) {
+        if *self.busy.peek() {
+            cancel(self.task);
+            self.asked.set(self.answered.cloned());
+            self.busy.set(false);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -126,6 +180,7 @@ pub struct Details {
 pub struct AppState {
     pub screen: Signal<Screen>,
     history: CopyValue<Vec<Visit>>,
+    scrolls: CopyValue<HashMap<Screen, f64>>,
     pub error: Signal<Option<String>>,
     pub catalog: Catalog,
     pub search: Search,
@@ -147,14 +202,11 @@ impl AppState {
         Self {
             screen: Signal::default(),
             history: CopyValue::default(),
+            scrolls: CopyValue::default(),
             error: Signal::default(),
             catalog: Catalog {
-                items: Signal::default(),
                 loading: Signal::new(true),
-                loading_more: Signal::default(),
-                done: CopyValue::default(),
-                scroll: CopyValue::default(),
-                task: CopyValue::default(),
+                ..Catalog::default()
             },
             search: Search::default(),
             details: Details::default(),
@@ -184,6 +236,9 @@ impl AppState {
             (from, platform::focus_key(), shown),
             to,
         );
+        if to != Screen::Home {
+            self.scrolls.write().remove(&to);
+        }
         self.error.set(None);
         self.screen.set(to);
     }
@@ -198,6 +253,7 @@ impl AppState {
         let restored = restored_details(shown, self.details.entry.peek().as_ref());
         if let Some(entry) = restored {
             self.show_details(entry);
+            self.scrolls.write().remove(&Screen::Details);
         }
         self.error.set(None);
         platform::restore_focus(focus);
@@ -206,29 +262,61 @@ impl AppState {
     }
 
     pub fn search(self) {
-        if self.find() {
-            self.navigate(Screen::Search);
+        self.find(1, Duration::ZERO);
+    }
+
+    pub fn search_typed(self) {
+        self.find(TYPED_ENOUGH, TYPING_PAUSE);
+    }
+
+    fn find(self, at_least: usize, pause: Duration) {
+        let query = self.search.query.peek().trim().to_owned();
+        let next = self.search.look_up(&query, at_least, pause.is_zero());
+        if next == Lookup::Ignore {
+            return;
+        }
+        self.navigate(Screen::Search);
+        if next == Lookup::Ask {
+            self.ask(query, pause);
         }
     }
 
-    fn find(mut self) -> bool {
-        let query = self.search.query.peek().trim().to_owned();
-        if query.is_empty() {
-            return false;
+    fn ask(mut self, query: String, pause: Duration) {
+        self.error.set(None);
+        if cfg!(feature = "tv") {
+            self.search.answer(String::new(), Vec::new());
         }
-        self.search.busy.set(true);
-        self.search.results.set(Vec::new());
+        self.search.start(query.clone());
         restart(self.search.task, async move {
+            sleep(pause).await;
+            self.search.waiting.set(false);
             match self.providers().await.search(&query).await {
-                Ok(found) => self.search.results.set(search::rank(found, &query)),
-                Err(e) => self.report(text().search_failed, e),
+                Ok(found) => {
+                    let found = search::rank(found, &query);
+                    self.scrolls.write().remove(&Screen::Search);
+                    self.search.answer(query, found);
+                }
+                Err(e) => {
+                    self.search.answer(String::new(), Vec::new());
+                    self.report(text().search_failed, e);
+                }
             }
-            self.search.busy.set(false);
         });
-        true
+    }
+
+    pub fn restore_scroll(self) {
+        let top = self.scrolls.peek().get(&*self.screen.peek()).copied();
+        document::eval(&format!(
+            "document.querySelector('.content').scrollTop = {};",
+            top.unwrap_or_default()
+        ));
     }
 
     pub fn reload(mut self) {
+        forget_categories(&mut self.history.write());
+        if matches!(*self.screen.peek(), Screen::Category(_)) {
+            self.navigate(Screen::Home);
+        }
         self.providers.set(load_providers(self.device.timeout()));
         self.catalog.loading_more.set(false);
         restart(self.catalog.task, self.load_catalog());
@@ -248,8 +336,10 @@ impl AppState {
         } else if let Some(entry) = self.details.entry.peek().clone() {
             self.load_details(entry, *self.details.season.peek());
         }
-        if !self.search.results.peek().is_empty() {
-            self.find();
+        self.search.answered.set(String::new());
+        let asked = self.search.asked.cloned();
+        if !asked.is_empty() {
+            self.ask(asked, Duration::ZERO);
         }
     }
 
@@ -261,8 +351,12 @@ impl AppState {
     async fn load_catalog(mut self) {
         self.error.set(None);
         self.catalog.loading.set(true);
+        self.catalog.shelves.write().clear();
         match self.providers().await.catalog().await {
-            Ok(entries) => self.catalog.items.set(entries),
+            Ok(shelves) => {
+                self.catalog.slide.set(0);
+                self.catalog.shelves.set(shelves);
+            }
             Err(e) => self.report(text().catalog_failed, e),
         }
         self.catalog.done.set(false);
@@ -273,25 +367,59 @@ impl AppState {
         if *self.catalog.loading.peek()
             || *self.catalog.loading_more.peek()
             || *self.catalog.done.peek()
-            || self.catalog.items.peek().is_empty()
+            || self.catalog.shelves.peek().is_empty()
         {
             return;
         }
         self.catalog.loading_more.set(true);
         restart(self.catalog.task, async move {
-            let mut seen: HashSet<_> = self
-                .catalog
-                .items
-                .peek()
-                .iter()
-                .map(MediaEntry::key)
-                .collect();
-            match self.providers().await.catalog_more(&mut seen).await {
-                Some(fresh) => self.catalog.items.write().extend(fresh),
-                None => self.catalog.done.set(true),
+            let more = persist(async || self.providers().await.catalog_more().await.ok());
+            match more.await {
+                Some(fresh) if fresh.is_empty() => self.catalog.done.set(true),
+                Some(fresh) => self.catalog.shelves.write().extend(fresh),
+                None => {}
             }
             self.catalog.loading_more.set(false);
         });
+    }
+
+    pub fn extend_shelf(mut self, index: usize) {
+        let more = self
+            .catalog
+            .shelves
+            .peek()
+            .get(index)
+            .filter(|shelf| !shelf.loading)
+            .and_then(|shelf| Some((shelf.entries.first()?.clone(), shelf.next.clone()?)));
+        let Some((like, page)) = more else {
+            return;
+        };
+        self.catalog.shelves.write()[index].loading = true;
+        let providers = self.providers.read().clone();
+        spawn_forever(async move {
+            let replaced = || !providers.ptr_eq(&self.providers.read());
+            let more = persist(async || {
+                let more = providers.clone().await.browse(&like, &page).await;
+                if replaced() {
+                    return Some((Vec::new(), None));
+                }
+                more.inspect_err(|e| warn!("{page:?} failed: {e}")).ok()
+            });
+            let more = more.await;
+            if replaced() {
+                return;
+            }
+            let shelf = &mut self.catalog.shelves.write()[index];
+            if let Some((fresh, next)) = more {
+                shelf.extend(fresh);
+                shelf.next = next;
+            }
+            shelf.loading = false;
+        });
+    }
+
+    pub async fn moved_image(self, provider: usize, url: &str) -> Option<String> {
+        self.providers().await.moved_image(provider, url)
     }
 
     pub fn open(self, entry: MediaEntry) {
@@ -302,12 +430,7 @@ impl AppState {
     fn show_details(mut self, entry: MediaEntry) {
         self.details.entry.set(Some(entry.clone()));
         self.details.season.set(None);
-        let watching = self
-            .watch
-            .peek()
-            .iter()
-            .find(|item| item.entry.key() == entry.key())
-            .and_then(|item| item.season);
+        let watching = watch::find(&self.watch.peek(), &entry).and_then(|item| item.season);
         self.load_details(entry, watching);
     }
 
@@ -315,14 +438,13 @@ impl AppState {
         let Some(entry) = self.details.entry.peek().clone() else {
             return;
         };
+        self.error.set(None);
         self.details.season.set(Some(season));
         self.details.episodes.set(Vec::new());
         self.details.loading.set(true);
         restart(self.details.task, async move {
-            let episodes = async { self.provider(&entry).await?.episodes(&entry, season).await };
-            match episodes.await {
-                Ok(episodes) => self.details.episodes.set(episodes),
-                Err(e) => self.report(text().episodes_failed, e),
+            if let Err(e) = self.load_season(&entry, season).await {
+                self.report(text().episodes_failed, e);
             }
             self.details.loading.set(false);
         });
@@ -347,8 +469,7 @@ impl AppState {
         entry: &MediaEntry,
         preferred: Option<u32>,
     ) -> ProviderResult<()> {
-        let provider = self.provider(entry).await?;
-        let details = provider.details(entry).await?;
+        let details = self.provider(entry).await?.details(entry).await?;
         let pick = preferred
             .filter(|p| details.seasons.contains(p))
             .or(details.seasons.first().copied());
@@ -356,10 +477,14 @@ impl AppState {
         self.details.seasons.set(details.seasons);
         if let Some(season) = pick {
             self.details.season.set(Some(season));
-            self.details
-                .episodes
-                .set(provider.episodes(entry, season).await?);
+            self.load_season(entry, season).await?;
         }
+        Ok(())
+    }
+
+    async fn load_season(mut self, entry: &MediaEntry, season: u32) -> ProviderResult<()> {
+        let episodes = self.provider(entry).await?.episodes(entry, season).await?;
+        self.details.episodes.set(episodes);
         Ok(())
     }
 
@@ -375,6 +500,50 @@ impl AppState {
         if let Some(entry) = self.details.entry.peek().clone() {
             self.play(entry, Some(season), Some(episode));
         }
+    }
+
+    pub fn play_title(mut self, entry: MediaEntry) {
+        let saved = watch::find(&self.watch.peek(), &entry).cloned();
+        if let Some(item) = saved {
+            return self.resume(item);
+        }
+        if entry.is_movie() {
+            return self.play(entry, None, None);
+        }
+        self.clear_episodes();
+        self.details.entry.set(Some(entry.clone()));
+        self.play_season(entry, None);
+    }
+
+    fn play_season(mut self, entry: MediaEntry, season: Option<u32>) {
+        self.show_player(Playback::new(entry.clone(), season, None, 0.0));
+        restart(self.stream_task, async move {
+            let loaded = match season {
+                Some(season) => self
+                    .load_season(&entry, season)
+                    .await
+                    .inspect(|()| self.details.season.set(Some(season))),
+                None => self.fill_details(&entry, None).await,
+            };
+            if let Err(e) = loaded {
+                return self.playback_failed(text().episodes_failed, e);
+            }
+            let first = self
+                .details
+                .season
+                .peek()
+                .zip(watch::first_episode(&self.details.episodes.peek()).cloned());
+            let Some((season, episode)) = first else {
+                return self.playback_failed(text().stream_failed, text().no_episodes);
+            };
+            let playback =
+                self.device
+                    .local(Playback::new(entry, Some(season), Some(episode), 0.0));
+            self.playback.set(Some(playback.clone()));
+            if playback.url.is_none() {
+                self.load_stream(playback).await;
+            }
+        });
     }
 
     pub fn resume(self, item: WatchItem) {
@@ -429,6 +598,10 @@ impl AppState {
     fn show_player(mut self, playback: Playback) {
         self.end_session();
         self.error.set(None);
+        self.catalog
+            .offsets
+            .write()
+            .remove(text().continue_watching);
         self.playback.set(Some(playback));
         self.navigate(Screen::Player);
     }
@@ -449,7 +622,7 @@ impl AppState {
                 || watch::next_season(&self.details.seasons.read(), *season).is_some())
     }
 
-    pub fn play_next(mut self) {
+    pub fn play_next(self) {
         let Some(playback) = self.playback.peek().clone() else {
             return;
         };
@@ -470,42 +643,27 @@ impl AppState {
         let Some(next_season) = watch::next_season(&self.details.seasons.peek(), season) else {
             return;
         };
-        self.end_session();
-        self.error.set(None);
-        if let Some(current) = self.playback.write().as_mut() {
-            current.url = None;
+        self.play_season(playback.entry, Some(next_season));
+    }
+
+    pub fn retry(self) {
+        let Some(playback) = self.playback.peek().clone() else {
+            return;
+        };
+        if playback.lacks_episode() {
+            return self.play_season(playback.entry, playback.season);
         }
-        restart(self.stream_task, async move {
-            let entry = playback.entry;
-            let episodes = async {
-                self.provider(&entry)
-                    .await?
-                    .episodes(&entry, next_season)
-                    .await
-            };
-            let episodes = match episodes.await {
-                Ok(episodes) => episodes,
-                Err(e) => return self.report(text().next_season_failed, e),
-            };
-            let Some(first) = watch::first_episode(&episodes).cloned() else {
-                return self.report(text().next_season_failed, text().no_episodes);
-            };
-            self.details.episodes.set(episodes);
-            self.details.season.set(Some(next_season));
-            let next = self
-                .device
-                .local(Playback::new(entry, Some(next_season), Some(first), 0.0));
-            self.playback.set(Some(next.clone()));
-            if next.url.is_none() {
-                self.load_stream(next).await;
-            }
-        });
+        let time = playback.reached(self.player.status.peek().time);
+        self.resume(playback.at(time, 0.0));
     }
 
     pub fn show_playing_details(self) {
         let Some(playback) = self.playback.peek().clone() else {
             return;
         };
+        if playback.season.is_none() && !playback.entry.is_movie() {
+            return self.open(playback.entry);
+        }
         self.prepare_details(&playback.entry, playback.season);
         self.navigate(Screen::Details);
     }
@@ -588,7 +746,7 @@ impl AppState {
                     current.url = Some(stream.url);
                 }
             }
-            Err(e) => self.report(text().stream_failed, e),
+            Err(e) => self.playback_failed(text().stream_failed, e),
         }
     }
 
@@ -648,7 +806,7 @@ impl AppState {
 
     async fn reload_state(self) {
         let saved = loop {
-            sleep(STATE_RETRY).await;
+            sleep(RETRY_PAUSE).await;
             match platform::load_replica().await {
                 Ok(saved) => break saved,
                 Err(e) => warn!("cannot read the saved state yet: {e}"),
@@ -685,6 +843,13 @@ impl AppState {
         }
     }
 
+    pub fn playback_failed(mut self, context: &str, error: impl Display) {
+        if let Some(playback) = self.playback.write().as_mut() {
+            playback.url = None;
+            playback.failed = Some(format!("{context}: {error}"));
+        }
+    }
+
     pub fn report(mut self, context: &str, error: impl Display) {
         self.error.set(Some(format!("{context}: {error}")));
     }
@@ -700,6 +865,10 @@ fn visit(history: &mut Vec<Visit>, from: Visit, to: Screen) {
     } else if history.last().is_some_and(|(screen, ..)| *screen == to) {
         history.pop();
     }
+}
+
+fn forget_categories(history: &mut Vec<Visit>) {
+    history.retain(|(screen, ..)| !matches!(screen, Screen::Category(_)));
 }
 
 fn leaving_details(from: Screen, entry: Option<&MediaEntry>) -> Option<MediaEntry> {
@@ -723,10 +892,30 @@ fn of_season(listed: Option<u32>, episodes: &[Episode], season: Option<u32>) -> 
 }
 
 #[derive(Debug, PartialEq)]
+enum Lookup {
+    Ignore,
+    Show,
+    Ask,
+}
+
+#[derive(Debug, PartialEq)]
 enum List {
     Keep,
     Load,
     Clear,
+}
+
+async fn persist<T>(mut attempt: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+    let mut pause = RETRY_PAUSE;
+    for _ in 1..PERSISTENCE {
+        let found = attempt().await;
+        if found.is_some() {
+            return found;
+        }
+        sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+    }
+    attempt().await
 }
 
 fn next_list(entry: &MediaEntry, season: Option<u32>, shown: bool, listed: bool) -> List {
@@ -786,18 +975,14 @@ pub fn App() -> Element {
         app.sync().await;
     });
     use_effect(move || {
-        let top = match *app.screen.read() {
-            Screen::Home => *app.catalog.scroll.peek(),
-            _ => 0.0,
-        };
-        document::eval(&format!(
-            "document.querySelector('.content').scrollTop = {top};"
-        ));
+        app.screen.read();
+        app.restore_scroll();
     });
 
     let screen = *app.screen.read();
     let page = match screen {
         Screen::Home => rsx! { HomeView {} },
+        Screen::Category(index) => rsx! { CategoryView { index } },
         Screen::Search => rsx! { SearchView {} },
         Screen::Details => match app.details.entry.cloned() {
             Some(entry) => rsx! { DetailsView { entry } },
@@ -811,12 +996,12 @@ pub fn App() -> Element {
     rsx! {
         style { dangerous_inner_html: CSS }
         platform::Head {}
-        div { class: "app",
+        div { class: if *app.catalog.scrolled.read() { "app scrolled" } else { "app" },
             if screen != Screen::Player {
                 Navbar {}
             }
             if let Some(message) = app.error.cloned() {
-                div { class: "error-bar", role: "alert",
+                div { class: "toast", role: "alert",
                     span { "{message}" }
                     button {
                         class: "dismiss",
@@ -829,13 +1014,17 @@ pub fn App() -> Element {
             main {
                 class: "content",
                 onscroll: move |e: Event<ScrollData>| {
-                    if *app.screen.peek() != Screen::Home {
-                        return;
-                    }
                     let top = e.scroll_top();
-                    app.catalog.scroll.set(top);
-                    if top + f64::from(e.client_height())
-                        >= f64::from(e.scroll_height()) - LOAD_MORE_THRESHOLD
+                    let scrolled = top > SCROLLED_AFTER;
+                    if *app.catalog.scrolled.peek() != scrolled {
+                        app.catalog.scrolled.set(scrolled);
+                    }
+                    let screen = *app.screen.peek();
+                    let before = app.scrolls.write().insert(screen, top);
+                    if screen == Screen::Home
+                        && before.is_none_or(|before| top > before)
+                        && top + f64::from(e.client_height())
+                            >= f64::from(e.scroll_height()) - LOAD_MORE_THRESHOLD
                     {
                         app.load_more();
                     }
@@ -850,17 +1039,37 @@ pub fn App() -> Element {
 mod tests {
     use super::*;
 
+    fn with_search(test: impl FnOnce(Search)) {
+        VirtualDom::new(|| rsx! {}).in_scope(ScopeId::ROOT, || test(Search::default()));
+    }
+
     #[test]
-    fn playback_title_depends_on_episode() {
-        let entry = MediaEntry {
-            name: "Lost".into(),
-            year: Some("2004".into()),
-            ..Default::default()
-        };
-        let movie = Playback::new(entry.clone(), None, None, 0.0);
-        assert_eq!(movie.title(), "Lost (2004)");
-        let episode = Playback::new(entry, Some(1), Some(Episode::numbered(2, "Pilot")), 0.0);
-        assert_eq!(episode.title(), "Lost S01E02 - Pilot");
+    fn a_search_is_asked_once_unless_enter_hurries_it() {
+        with_search(|mut search| {
+            assert_eq!(search.look_up("", 1, true), Lookup::Ignore);
+            assert_eq!(search.look_up("dark", 3, false), Lookup::Ask);
+            search.start("dark".into());
+            assert_eq!(search.look_up("dark", 1, true), Lookup::Ask);
+            search.waiting.set(false);
+            assert_eq!(search.look_up("dark", 1, true), Lookup::Show);
+            search.answer("dark".into(), Vec::new());
+            assert_eq!(search.look_up("dark", 3, false), Lookup::Show);
+            assert_eq!(search.look_up("dark", 1, true), Lookup::Ask);
+        });
+    }
+
+    #[test]
+    fn a_search_left_halfway_is_asked_again_and_the_one_on_screen_is_not() {
+        with_search(|search| {
+            search.start("dark".into());
+            assert_eq!(search.look_up("da", 3, false), Lookup::Ignore);
+            assert!(!*search.busy.peek());
+            assert_eq!(search.look_up("dark", 3, false), Lookup::Ask);
+            search.answer("dark".into(), Vec::new());
+            search.start("darkx".into());
+            assert_eq!(search.look_up("dark", 3, false), Lookup::Show);
+            assert!(!*search.busy.peek());
+        });
     }
 
     #[test]
@@ -876,6 +1085,16 @@ mod tests {
         );
         visit(&mut history, (Screen::Player, None, None), Screen::Details);
         assert_eq!(history, [(Screen::Home, None, None)]);
+    }
+
+    #[test]
+    fn a_new_catalogue_forgets_the_categories_of_the_old_one() {
+        let mut history = [Screen::Home, Screen::Category(2), Screen::Details]
+            .map(|screen| (screen, None, None))
+            .to_vec();
+        forget_categories(&mut history);
+        let left: Vec<_> = history.iter().map(|(screen, ..)| *screen).collect();
+        assert_eq!(left, [Screen::Home, Screen::Details]);
     }
 
     #[test]
@@ -938,6 +1157,47 @@ mod tests {
         let list = of_season(Some(2), &first_season, playing.season);
         assert!(watch::finish(&mut items, &playing, list));
         assert!(of_season(Some(1), &first_season, None).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_fails_is_asked_for_less_and_less_often_and_then_left() {
+        let start = tokio::time::Instant::now();
+        let mut asked = Vec::new();
+        let answered = persist(async || {
+            asked.push(start.elapsed().as_secs());
+            (asked.len() == 5).then_some(())
+        });
+        assert_eq!(answered.await, Some(()));
+        assert_eq!(asked, [0, 10, 30, 70, 130]);
+        let mut asked = 0;
+        let refused = persist(async || {
+            asked += 1;
+            None::<()>
+        });
+        assert_eq!(refused.await, None);
+        assert_eq!(asked, PERSISTENCE);
+    }
+
+    #[test]
+    fn only_a_series_can_lack_its_episode() {
+        let film = MediaEntry {
+            media_type: crate::providers::MediaType::Movie,
+            ..Default::default()
+        };
+        let lacks = |entry: &MediaEntry, episode| {
+            Playback::new(entry.clone(), None, episode, 0.0).lacks_episode()
+        };
+        let series = MediaEntry::default();
+        assert!(lacks(&series, None));
+        assert!(!lacks(&series, Some(Episode::numbered(1, ""))));
+        assert!(!lacks(&film, None));
+    }
+
+    #[test]
+    fn a_retry_goes_on_from_where_the_video_stopped() {
+        let playback = Playback::new(MediaEntry::default(), None, None, 30.0);
+        assert_eq!(playback.reached(108.0), 108.0);
+        assert_eq!(playback.reached(0.0), 30.0);
     }
 
     #[test]

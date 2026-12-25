@@ -1,40 +1,45 @@
 use super::CLOSE_ICON;
-use super::poster::{GHOST_CARDS, GhostCards, PosterCard, card_background};
+use super::billboard::{Billboard, GhostBillboard};
+use super::details_view::time_left;
+use super::poster::Still;
+use super::shelf::{GhostShelf, TitleShelf, Track};
 use crate::app::AppState;
 use crate::i18n::text;
+use crate::platform::restore_focus;
+use crate::providers::{MediaEntry, Shelf, ShelfKind};
 use crate::watch::WatchItem;
 use dioxus::prelude::*;
 
-const GHOST_ROW: usize = 6;
+const MAX_SLIDES: usize = 30;
 
 #[component]
 pub fn HomeView() -> Element {
     let app = use_context::<AppState>();
-    let catalog = app.catalog.items.read();
+    let shelves = app.catalog.shelves.read();
     let watching = app.watch.read();
     let loading = *app.catalog.loading.read();
+    let trending = shelves.iter().find(|s| s.kind == ShelfKind::Trending);
+    let slides = trending.map(slides).unwrap_or_default();
     let t = text();
 
     rsx! {
         div { class: "catalog-view",
+            if let Some(trending) = trending.filter(|_| !slides.is_empty()) {
+                Billboard { title: trending.title.clone(), entries: slides }
+            } else if shelves.is_empty() && loading {
+                GhostBillboard { label: t.loading }
+            }
             if !watching.is_empty() {
-                section { class: "continue-section",
-                    div { class: "section-header",
-                        h2 { class: "section-title", "{t.continue_watching}" }
-                    }
-                    div { class: "continue-row",
-                        for item in watching.iter() {
-                            ContinueCard {
-                                key: "{item.entry.provider}-{item.entry.id}",
-                                item: item.clone(),
-                            }
+                Track { id: "shelf-watch", title: t.continue_watching,
+                    for item in watching.iter() {
+                        ContinueCard {
+                            key: "{item.entry.provider}-{item.entry.id}",
+                            item: item.clone(),
                         }
                     }
                 }
             }
-            if catalog.is_empty() && loading {
-                GhostCards { count: GHOST_CARDS, label: t.loading }
-            } else if catalog.is_empty() {
+            if shelves.is_empty() && !loading {
                 div { class: "center-msg compact",
                     span { class: "empty-msg", "{t.no_media}" }
                     button {
@@ -45,41 +50,51 @@ pub fn HomeView() -> Element {
                     }
                 }
             }
-            div { class: "media-grid",
-                for entry in catalog.iter() {
-                    PosterCard { key: "{entry.provider}-{entry.id}", entry: entry.clone() }
-                }
+            for (index, shelf) in shelves.iter().enumerate() {
+                TitleShelf { key: "{index}-{shelf.title}", index }
             }
-            if *app.catalog.loading_more.read() {
-                GhostCards { count: GHOST_ROW, label: t.loading_more }
+            if loading || *app.catalog.loading_more.read() {
+                GhostShelf { label: if loading { t.loading } else { t.loading_more } }
             }
         }
     }
 }
 
+fn slides(shelf: &Shelf) -> Vec<MediaEntry> {
+    shelf
+        .entries
+        .iter()
+        .filter(|entry| entry.backdrop_url.is_some() && !entry.coming_soon)
+        .take(MAX_SLIDES)
+        .cloned()
+        .collect()
+}
+
 #[component]
 fn ContinueCard(item: WatchItem) -> Element {
     let app = use_context::<AppState>();
-    let image = item
-        .episode
-        .as_ref()
-        .and_then(|ep| ep.image_url.as_deref())
-        .or(item.entry.image_url.as_deref());
-    let background = card_background(&item.entry.name, image);
-    let subtitle = subtitle(&item);
+    let episode = episode_label(&item);
+    let left = item.started().then(|| time_left(&item));
     let progress = format!("{:.1}%", item.progress_pct());
     let name = item.entry.name.clone();
     let key = item.entry.key();
     rsx! {
-        div { class: "continue-card", style: "{background}",
+        div {
+            class: "continue-card",
+            Still { entry: item.entry.clone(), episode: item.episode.clone() }
             button {
                 class: "continue-open",
-                "data-focus": "watch-{key.0}-{key.1}",
+                "data-focus": focus_key(key),
                 onclick: move |_| app.resume(item.clone()),
                 span { class: "continue-overlay",
                     span { class: "continue-name", "{name}" }
-                    if let Some(subtitle) = subtitle {
-                        span { class: "continue-episode", "{subtitle}" }
+                    span { class: "facts",
+                        if let Some(episode) = episode {
+                            span { "{episode}" }
+                        }
+                        if let Some(left) = left {
+                            span { "{left}" }
+                        }
                     }
                     span { class: "continue-progress",
                         span { style: "width: {progress};" }
@@ -89,14 +104,29 @@ fn ContinueCard(item: WatchItem) -> Element {
             button {
                 class: "continue-remove",
                 aria_label: (text().remove_from_continue_watching)(&name),
-                onclick: move |_| app.remove_watch(key),
+                onclick: move |_| {
+                    restore_focus(beside(&app.watch.peek(), key).map(focus_key));
+                    app.remove_watch(key);
+                },
                 span { class: "close-icon", dangerous_inner_html: CLOSE_ICON }
             }
         }
     }
 }
 
-fn subtitle(item: &WatchItem) -> Option<String> {
+fn focus_key((provider, id): (usize, u64)) -> String {
+    format!("watch-{provider}-{id}")
+}
+
+fn beside(items: &[WatchItem], key: (usize, u64)) -> Option<(usize, u64)> {
+    let at = items.iter().position(|item| item.entry.key() == key)?;
+    let next = items
+        .get(at + 1)
+        .or_else(|| items.get(at.checked_sub(1)?))?;
+    Some(next.entry.key())
+}
+
+fn episode_label(item: &WatchItem) -> Option<String> {
     let (season, episode) = item.season.zip(item.episode.as_ref())?;
     Some(episode.label(season))
 }
@@ -108,14 +138,49 @@ mod tests {
     use crate::watch::start_of;
 
     #[test]
+    fn a_removed_title_leaves_the_focus_on_the_one_beside_it() {
+        let item = |id| {
+            let entry = MediaEntry {
+                id,
+                ..Default::default()
+            };
+            start_of(entry, 1, Episode::numbered(1, ""))
+        };
+        let items = [item(1), item(2), item(3)];
+        assert_eq!(beside(&items, (0, 2)), Some((0, 3)));
+        assert_eq!(beside(&items, (0, 3)), Some((0, 2)));
+        assert_eq!(beside(&items[..1], (0, 1)), None);
+    }
+
+    #[test]
+    fn the_slideshow_leaves_out_titles_that_cannot_be_shown_or_played() {
+        let title = |id, coming_soon, backdrop: Option<&str>| MediaEntry {
+            id,
+            coming_soon,
+            backdrop_url: backdrop.map(String::from),
+            ..Default::default()
+        };
+        let playable = title(1, false, Some("wide"));
+        let shelf = Shelf {
+            entries: vec![
+                title(2, true, Some("wide")),
+                title(3, false, None),
+                playable.clone(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(slides(&shelf), [playable]);
+    }
+
+    #[test]
     fn continue_cards_name_the_episode_without_a_dangling_separator() {
         let entry = MediaEntry::default();
         assert_eq!(
-            subtitle(&start_of(entry.clone(), 1, Episode::numbered(2, "Pilot"))).as_deref(),
+            episode_label(&start_of(entry.clone(), 1, Episode::numbered(2, "Pilot"))).as_deref(),
             Some("S01E02 - Pilot")
         );
         assert_eq!(
-            subtitle(&start_of(entry.clone(), 1, Episode::numbered(2, ""))).as_deref(),
+            episode_label(&start_of(entry.clone(), 1, Episode::numbered(2, ""))).as_deref(),
             Some("S01E02")
         );
         let movie = WatchItem {
@@ -123,6 +188,6 @@ mod tests {
             episode: None,
             ..start_of(entry, 1, Episode::numbered(2, "Pilot"))
         };
-        assert_eq!(subtitle(&movie), None);
+        assert_eq!(episode_label(&movie), None);
     }
 }

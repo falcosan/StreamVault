@@ -1,7 +1,7 @@
 use super::download::{Download, Status};
 use super::{play_download, reveal};
 use crate::app::{AppState, CSS, Screen, use_document_lang};
-use crate::gui::poster::card_background;
+use crate::gui::poster::Still;
 use crate::gui::{BackButton, CLOSE_ICON, PLAY_ICON, UPDATE_ICON};
 use crate::i18n::{Text, text};
 use crate::providers::{Episode, MediaEntry};
@@ -10,7 +10,6 @@ use dioxus::prelude::*;
 const FOLDER_ICON: &str = include_str!("../../assets/img/vector/folder.svg");
 const TRASH_ICON: &str = include_str!("../../assets/img/vector/trash.svg");
 const DOWNLOAD_ICON: &str = include_str!("../../assets/img/vector/download.svg");
-const CHECK_ICON: &str = include_str!("../../assets/img/vector/check.svg");
 
 #[component]
 pub fn AlreadyOpen() -> Element {
@@ -52,7 +51,7 @@ pub fn EntryActions(entry: MediaEntry, season: Option<u32>, episode: Option<Epis
         Some(Status::Queued) => (t.queued.to_owned(), None),
         Some(Status::Downloading(percent)) => ((t.progress)(*percent), None),
         Some(Status::Muxing) => (t.finishing.to_owned(), None),
-        Some(Status::Completed) => (t.downloaded.to_owned(), Some(CHECK_ICON)),
+        Some(Status::Completed) => (t.downloaded.to_owned(), Some(FOLDER_ICON)),
         Some(Status::Failed(_)) => (t.retry.to_owned(), Some(UPDATE_ICON)),
     };
     let number = episode.as_ref().map(Episode::number_text);
@@ -161,7 +160,6 @@ fn DownloadItem(download: Download) -> Element {
     let title = download
         .entry
         .title(download.season, download.episode.as_ref());
-    let background = card_background(name, thumbnail(&download));
     let ready = download.status == Status::Completed;
     let id = download.id;
     let t = text();
@@ -170,7 +168,6 @@ fn DownloadItem(download: Download) -> Element {
         div { class: "dl-item {phase(&download.status)}",
             button {
                 class: "dl-thumb",
-                style: "{background}",
                 disabled: !ready,
                 aria_label: (t.desktop.play_title)(&title),
                 onclick: move |_| {
@@ -178,6 +175,7 @@ fn DownloadItem(download: Download) -> Element {
                         play_download(app, download);
                     }
                 },
+                Still { entry: download.entry.clone(), episode: download.episode.clone() }
                 if ready {
                     span { class: "dl-thumb-play", dangerous_inner_html: PLAY_ICON }
                 }
@@ -213,7 +211,6 @@ fn DownloadItem(download: Download) -> Element {
                         },
                         Status::Completed => rsx! {
                             span { class: "dl-state",
-                                span { class: "dl-state-icon", dangerous_inner_html: CHECK_ICON }
                                 "{ready_label(t, download.size)}"
                             }
                         },
@@ -304,15 +301,6 @@ fn percent(status: &Status) -> u8 {
         Status::Muxing | Status::Completed => 100,
         Status::Queued | Status::Failed(_) => 0,
     }
-}
-
-fn thumbnail(download: &Download) -> Option<&str> {
-    download
-        .episode
-        .as_ref()
-        .and_then(|e| e.image_url.as_deref())
-        .or(download.entry.backdrop_url.as_deref())
-        .or(download.entry.image_url.as_deref())
 }
 
 fn detail(t: &Text, download: &Download) -> String {
@@ -424,19 +412,5 @@ mod tests {
             summary(Lang::It.text(), &active, 1, 0),
             "2 in download · 1 non riuscito · 1 titolo pronto"
         );
-    }
-
-    #[test]
-    fn thumbnails_prefer_the_episode_still() {
-        let mut item = download(Status::Completed);
-        item.entry.image_url = Some("poster".into());
-        assert_eq!(thumbnail(&item), Some("poster"));
-        item.entry.backdrop_url = Some("backdrop".into());
-        assert_eq!(thumbnail(&item), Some("backdrop"));
-        item.episode = Some(Episode {
-            image_url: Some("still".into()),
-            ..Episode::numbered(1, "Pilot")
-        });
-        assert_eq!(thumbnail(&item), Some("still"));
     }
 }

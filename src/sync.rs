@@ -172,8 +172,11 @@ impl Replica {
         let mut kept = HashSet::new();
         for (index, item) in after.iter().take(MAX_WATCH).enumerate() {
             let key = watch_key(item);
-            if previous.get(&key) != Some(item) {
-                let value = serde_json::to_value(item).ok();
+            let value = serde_json::to_value(item).ok();
+            let saved = value
+                .as_ref()
+                .and_then(|value| WatchItem::deserialize(value).ok());
+            if previous.get(&key) != saved.as_ref() {
                 self.write(key.clone(), value, at.saturating_sub(index as u64));
             }
             kept.insert(key);
@@ -393,6 +396,17 @@ mod tests {
             ]
         );
         assert_eq!(ids(&replica.watch()), [3, 2]);
+    }
+
+    #[test]
+    fn a_detail_that_is_never_saved_is_not_a_change() {
+        let mut played = item(1, 5.0);
+        played.entry.logo_url = Some("logo".into());
+        let mut replica = Replica::new("tv");
+        replica.record_watch(std::slice::from_ref(&played), 1_000);
+        replica.pending.clear();
+        replica.record_watch(&[played], 2_000);
+        assert!(replica.changes().is_empty());
     }
 
     #[test]

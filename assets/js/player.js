@@ -34,6 +34,13 @@ const buffering = (video, started) =>
     ? !started
     : video.seeking || video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA;
 
+const bufferedTo = ({ buffered, currentTime }) => {
+  for (let i = 0; i < buffered.length; i++)
+    if (buffered.start(i) <= currentTime && currentTime <= buffered.end(i))
+      return buffered.end(i);
+  return 0;
+};
+
 const track = (t) => ({
   language: t.lang || t.language || "",
   label: t.name || t.label || "",
@@ -96,7 +103,7 @@ function applySubtitles(player, prefs) {
     );
 }
 
-function attach(video, url, start, prefs, languages, send) {
+function attach(video, url, start, prefs, languages, send, sound) {
   let started = false;
   let available = false;
   let player;
@@ -108,7 +115,7 @@ function attach(video, url, start, prefs, languages, send) {
       duration: Number.isFinite(video.duration) ? video.duration : 0,
       paused: video.paused,
       waiting: buffering(video, started),
-      fullscreen: Boolean(document.fullscreenElement),
+      buffered: bufferedTo(video),
       castable: available && video.readyState >= HTMLMediaElement.HAVE_METADATA,
     });
   const tracks = () =>
@@ -128,6 +135,7 @@ function attach(video, url, start, prefs, languages, send) {
     playing: status,
     seeking: status,
     seeked: status,
+    progress: status,
     canplay: () => {
       started = true;
       status();
@@ -139,9 +147,9 @@ function attach(video, url, start, prefs, languages, send) {
       if (prefs.speed > 0) video.playbackRate = prefs.speed;
     },
   };
+  Object.assign(video, sound);
   for (const [name, listener] of Object.entries(listeners))
     video.addEventListener(name, listener);
-  document.addEventListener("fullscreenchange", status);
   video.remote
     ?.watchAvailability((found) => {
       available = found;
@@ -151,7 +159,6 @@ function attach(video, url, start, prefs, languages, send) {
   const unlisten = () => {
     for (const [name, listener] of Object.entries(listeners))
       video.removeEventListener(name, listener);
-    document.removeEventListener("fullscreenchange", status);
     video.remote?.cancelWatchAvailability().catch(() => {});
   };
   const session = (stop) => ({
@@ -232,6 +239,7 @@ function attach(video, url, start, prefs, languages, send) {
       hls.recoverMediaError();
       return;
     }
+    unlisten();
     hls.destroy();
     send({ type: "failed", reason: data.details });
   });
@@ -245,17 +253,20 @@ function seek(video, time) {
     video.currentTime = Math.min(Math.max(time, 0), video.duration);
 }
 
-function fullscreen(video) {
+function fullscreen() {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   else
-    video
-      .closest(".player-screen")
+    document
+      .querySelector(".player-screen")
       ?.requestFullscreen()
       .catch(() => {});
 }
 
 async function control(channel) {
   let session;
+  document.addEventListener("fullscreenchange", () =>
+    channel.send({ type: "fullscreen", on: Boolean(document.fullscreenElement) }),
+  );
   for (;;) {
     const command = await channel.recv();
     if (command.type === "attach") {
@@ -272,12 +283,17 @@ async function control(channel) {
           command.prefs,
           command.languages,
           send,
+          command.sound,
         );
       continue;
     }
     if (command.type === "detach") {
       session?.detach();
       session = undefined;
+      continue;
+    }
+    if (command.type === "fullscreen") {
+      fullscreen();
       continue;
     }
     const video = session?.video;
@@ -288,7 +304,7 @@ async function control(channel) {
     } else if (command.type === "seek_to") seek(video, command.time);
     else if (command.type === "select")
       session.select(command.menu, command.index);
-    else if (command.type === "fullscreen") fullscreen(video);
+    else if (command.type === "sound") Object.assign(video, command.sound);
     else if (command.type === "cast") video.remote?.prompt().catch(() => {});
   }
 }

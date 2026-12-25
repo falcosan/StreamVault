@@ -509,17 +509,27 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    fn place(script: &str, program: &Path) {
+        let source = program.with_extension("sh");
+        write(&source, script).unwrap();
+        let placed = std::process::Command::new("install")
+            .args(["-m", "755"])
+            .args([&source, program])
+            .status()
+            .unwrap();
+        assert!(placed.success());
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_tv_comes_online_by_its_serial_or_at_the_adb_port_of_its_address() {
-        use std::os::unix::fs::PermissionsExt;
         let session = Session::new("deploy_android_online").unwrap();
         let (adb, calls) = (session.scratch.join("adb"), session.scratch.join("calls"));
         let fake = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n[ \"$1 $3\" = '-s get-state' ] || exit 0\ncase \"$2\" in R58M|192.168.1.20:{ADB}) echo device;; esac\n",
             calls = calls.display()
         );
-        write(&adb, fake).unwrap();
-        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        place(&fake, &adb);
         let sdk = Sdk {
             root: session.scratch.clone(),
             adb,
@@ -536,7 +546,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn only_a_yes_to_another_computers_key_uninstalls_the_app() {
-        use std::os::unix::fs::PermissionsExt;
         let session = Session::new("deploy_android_install").unwrap();
         let (adb, calls) = (session.scratch.join("adb"), session.scratch.join("calls"));
         let sdk = Sdk {
@@ -548,8 +557,7 @@ mod tests {
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ngrep -q uninstall '{calls}' && exit 0\necho 'Failure [{failure}]' >&2\nexit 1\n",
                 calls = calls.display()
             );
-            write(&adb, fake).unwrap();
-            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            place(&fake, &adb);
             crate::deploy::remove(&calls);
             let asked = std::cell::Cell::new(false);
             let outcome = install(

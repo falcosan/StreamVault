@@ -1,6 +1,7 @@
 use super::{
-    Details, Episode, Http, MediaEntry, MediaType, Provider, ProviderError, ProviderResult,
-    StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, non_blank, uint, year,
+    Details, Episode, Http, MediaEntry, MediaType, Page, Provider, ProviderError, ProviderResult,
+    Shelf, ShelfKind, StreamUrl, fetch_json, fetch_text, fetch_vixcloud, items, merge, non_blank,
+    subdomain, uint, year,
 };
 use crate::i18n::Lang;
 use async_trait::async_trait;
@@ -8,12 +9,12 @@ use dioxus::logger::tracing::warn;
 use futures::future::join_all;
 use regex::{Captures, Regex};
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::collections::{HashSet, VecDeque};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 const IMAGE_TYPES: [&str; 4] = ["poster", "cover", "cover_mobile", "background"];
 const BACKDROP_TYPES: [&str; 2] = ["background", "cover"];
-const CATALOG_SIZE: usize = 100;
+const IMAGES_PATH: &str = "/images/";
 const SLIDERS_PER_REQUEST: usize = 6;
 const BROWSE_PAGE_SIZE: usize = 60;
 const BROWSE_MAX_PAGES: usize = 17;
@@ -23,54 +24,20 @@ pub struct StreamingCommunity {
     base: String,
     cdn: String,
     langs: [&'static str; 2],
-    browse: Mutex<Option<Browse>>,
-}
-
-struct Browse {
-    sections: Vec<(&'static str, Option<String>)>,
-    section: usize,
-    page: usize,
-}
-
-impl Browse {
-    fn new(genres: Vec<String>) -> Self {
-        let mut sections = vec![("trending", None), ("latest", None)];
-        sections.extend(genres.into_iter().map(|g| ("genre", Some(g))));
-        Self {
-            sections,
-            section: 0,
-            page: 1,
-        }
-    }
-
-    fn current(&self) -> Option<(&'static str, Option<String>, usize)> {
-        let (path, genre) = self.sections.get(self.section)?;
-        Some((path, genre.clone(), self.page))
-    }
-
-    fn advance(&mut self, titles: usize) {
-        if titles >= BROWSE_PAGE_SIZE && self.page < BROWSE_MAX_PAGES {
-            self.page += 1;
-        } else {
-            self.section += 1;
-            self.page = 1;
-        }
-    }
+    pending: Mutex<VecDeque<Value>>,
 }
 
 impl StreamingCommunity {
     pub fn new(client: Http, base: String, lang: Lang) -> Self {
         Self {
             client,
-            cdn: base
-                .replacen("://www.", "://", 1)
-                .replacen("://", "://cdn.", 1),
+            cdn: subdomain(&base, "cdn"),
             base,
             langs: match lang {
                 Lang::It => ["it", "en"],
                 Lang::En => ["en", "it"],
             },
-            browse: Mutex::new(None),
+            pending: Mutex::default(),
         }
     }
 
@@ -111,7 +78,9 @@ impl StreamingCommunity {
             score: v["score"].as_str().map(String::from),
             image_url: self.image(v),
             backdrop_url: self.find_image(v, &BACKDROP_TYPES),
+            logo_url: self.find_image(v, &["logo"]),
             description: description(v),
+            coming_soon: v["coming_soon"] == true,
             name,
             ..Default::default()
         })
@@ -138,25 +107,37 @@ impl StreamingCommunity {
     }
 
     fn cdn_image(&self, filename: &str) -> String {
-        format!("{}/images/{filename}", self.cdn)
+        format!("{}{IMAGES_PATH}{filename}", self.cdn)
     }
 
-    fn home(&self, page: &Value, seen: &mut HashSet<u64>) -> Vec<MediaEntry> {
-        let props = &page["props"];
-        let mut entries: Vec<MediaEntry> = self
-            .titles(
-                items(&props["sliders"]).flat_map(|s| items(&s["titles"])),
-                self.langs[0],
-            )
-            .filter(|e| seen.insert(e.id))
-            .collect();
-        if entries.is_empty() {
-            entries = self
-                .titles(items(&props["titles"]), self.langs[0])
-                .filter(|e| seen.insert(e.id))
-                .collect();
-        }
-        entries
+    fn shelves(&self, sliders: &Value) -> Vec<Shelf> {
+        items(sliders).filter_map(|s| self.shelf(s)).collect()
+    }
+
+    fn shelf(&self, slider: &Value) -> Option<Shelf> {
+        let title = slider["label"].as_str().and_then(non_blank)?;
+        let first = |path, genre| {
+            Some(Page {
+                path,
+                genre,
+                number: 1,
+            })
+        };
+        let (kind, next) = match slider["name"].as_str() {
+            Some("trending") => (ShelfKind::Trending, first("trending", None)),
+            Some("latest") => (ShelfKind::Plain, first("latest", None)),
+            Some("top10") => (ShelfKind::Ranked, None),
+            Some("genre") => (ShelfKind::Plain, first("genre", Some(title.clone()))),
+            _ => (ShelfKind::Plain, None),
+        };
+        let mut shelf = Shelf {
+            title,
+            kind,
+            next,
+            ..Shelf::default()
+        };
+        shelf.extend(self.titles(items(&slider["titles"]), self.langs[0]));
+        (!shelf.entries.is_empty()).then_some(shelf)
     }
 
     fn parse_episodes(&self, page: &Value) -> Vec<Episode> {
@@ -177,8 +158,8 @@ impl StreamingCommunity {
         episodes
     }
 
-    fn browse<T>(&self, f: impl FnOnce(&mut Option<Browse>) -> T) -> T {
-        f(&mut self.browse.lock().unwrap_or_else(PoisonError::into_inner))
+    fn pending(&self) -> MutexGuard<'_, VecDeque<Value>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -218,14 +199,18 @@ fn genres(page: &Value) -> Vec<String> {
         .collect()
 }
 
-fn slider_requests(genres: &[String]) -> impl Iterator<Item = Value> + '_ {
-    genres.chunks(SLIDERS_PER_REQUEST).map(|chunk| {
-        let sliders: Vec<Value> = chunk
-            .iter()
-            .map(|g| json!({ "name": "genre", "genre": g }))
-            .collect();
-        json!({ "sliders": sliders })
-    })
+fn slider_requests(genres: Vec<String>) -> VecDeque<Value> {
+    let sliders: Vec<Value> = std::iter::once(json!({ "name": "upcoming" }))
+        .chain(
+            genres
+                .into_iter()
+                .map(|genre| json!({ "name": "genre", "genre": genre })),
+        )
+        .collect();
+    sliders
+        .chunks(SLIDERS_PER_REQUEST)
+        .map(|chunk| json!({ "sliders": chunk }))
+        .collect()
 }
 
 pub(super) fn data_page(html: &str) -> ProviderResult<Value> {
@@ -284,21 +269,19 @@ impl Provider for StreamingCommunity {
     }
 
     async fn search(&self, query: &str) -> ProviderResult<Vec<MediaEntry>> {
-        let pages = join_all(self.langs.map(|lang| async move {
-            self.page(&format!("/{lang}/search"), &[("q", query)]).await
+        let results = join_all(self.langs.map(|lang| async move {
+            let page = self
+                .page(&format!("/{lang}/search"), &[("q", query)])
+                .await
+                .inspect_err(|e| warn!("StreamingCommunity {lang} search failed: {e}"))?;
+            Ok(self
+                .titles(items(&page["props"]["titles"]), lang)
+                .collect::<Vec<_>>())
         }))
         .await;
+        let mut entries = merge(results)?;
         let mut seen = HashSet::new();
-        let mut entries = Vec::new();
-        for (lang, page) in self.langs.into_iter().zip(pages) {
-            match page {
-                Ok(page) => entries.extend(
-                    self.titles(items(&page["props"]["titles"]), lang)
-                        .filter(|e| seen.insert(e.id)),
-                ),
-                Err(e) => warn!("StreamingCommunity {lang} search failed: {e}"),
-            }
-        }
+        entries.retain(|entry| seen.insert(entry.id));
         Ok(entries)
     }
 
@@ -351,70 +334,62 @@ impl Provider for StreamingCommunity {
         .await
     }
 
-    async fn catalog(&self) -> ProviderResult<Vec<MediaEntry>> {
+    async fn catalog(&self) -> ProviderResult<Vec<Shelf>> {
         let page = self.page(&format!("/{}", self.langs[0]), &[]).await?;
-        let mut seen = HashSet::new();
-        let mut entries = self.home(&page, &mut seen);
-        let genres = genres(&page);
-        let batches = self
-            .langs
-            .into_iter()
-            .flat_map(|lang| slider_requests(&genres).map(move |sliders| (lang, sliders)));
-        for (lang, sliders) in batches {
-            if entries.len() >= CATALOG_SIZE {
-                break;
-            }
+        *self.pending() = slider_requests(genres(&page));
+        let shelves = self.shelves(&page["props"]["sliders"]);
+        if shelves.is_empty() {
+            return self.catalog_more().await;
+        }
+        Ok(shelves)
+    }
+
+    async fn catalog_more(&self) -> ProviderResult<Vec<Shelf>> {
+        loop {
+            let Some(sliders) = self.pending().pop_front() else {
+                return Ok(Vec::new());
+            };
             let request = self
                 .client
                 .post(format!("{}/api/sliders/fetch", self.base))
-                .query(&[("lang", lang)])
+                .query(&[("lang", self.langs[0])])
                 .json(&sliders);
-            match fetch_json(request).await {
-                Ok(json) => entries.extend(
-                    self.titles(items(&json).flat_map(|s| items(&s["titles"])), lang)
-                        .filter(|e| seen.insert(e.id)),
-                ),
-                Err(e) => warn!("StreamingCommunity {lang} sliders failed: {e}"),
+            let page = fetch_json(request)
+                .await
+                .inspect_err(|_| self.pending().push_back(sliders))?;
+            let shelves = self.shelves(&page);
+            if !shelves.is_empty() {
+                return Ok(shelves);
             }
         }
-        self.browse(|b| *b = Some(Browse::new(genres)));
-        entries.truncate(CATALOG_SIZE);
-        Ok(entries)
     }
 
-    async fn catalog_more(&self) -> ProviderResult<Vec<MediaEntry>> {
-        loop {
-            let Some((path, genre, page)) = self.browse(|b| b.as_ref().and_then(Browse::current))
-            else {
-                return Ok(Vec::new());
-            };
-            let (lang, page) = (self.langs[0], page.to_string());
-            let mut query = vec![("lang", lang), ("page", page.as_str())];
-            if let Some(genre) = &genre {
-                query.push(("g", genre.as_str()));
-            }
-            let json = fetch_json(
-                self.client
-                    .get(format!("{}/{lang}/browse/{path}", self.base))
-                    .query(&query)
-                    .header("accept", "application/json")
-                    .header("x-requested-with", "XMLHttpRequest"),
-            )
-            .await;
-            let count = json
-                .as_ref()
-                .map_or(BROWSE_PAGE_SIZE, |json| items(&json["titles"]).count());
-            self.browse(|b| {
-                if let Some(b) = b {
-                    b.advance(count);
-                }
-            });
-            let json = json?;
-            let entries: Vec<MediaEntry> = self.titles(items(&json["titles"]), lang).collect();
-            if !entries.is_empty() {
-                return Ok(entries);
-            }
+    async fn browse(&self, page: &Page) -> ProviderResult<(Vec<MediaEntry>, Option<Page>)> {
+        let (lang, number) = (self.langs[0], page.number.to_string());
+        let mut query = vec![("lang", lang), ("page", number.as_str())];
+        if let Some(genre) = &page.genre {
+            query.push(("g", genre.as_str()));
         }
+        let json = fetch_json(
+            self.client
+                .get(format!("{}/{lang}/browse/{}", self.base, page.path))
+                .query(&query)
+                .header("accept", "application/json")
+                .header("x-requested-with", "XMLHttpRequest"),
+        )
+        .await?;
+        let titles = &json["titles"];
+        let more = items(titles).count() >= BROWSE_PAGE_SIZE && page.number < BROWSE_MAX_PAGES;
+        let next = more.then(|| Page {
+            number: page.number + 1,
+            ..page.clone()
+        });
+        Ok((self.titles(items(titles), lang).collect(), next))
+    }
+
+    fn moved_image(&self, url: &str) -> Option<String> {
+        let (_, filename) = url.split_once(IMAGES_PATH)?;
+        Some(self.cdn_image(filename))
     }
 }
 
@@ -429,7 +404,7 @@ mod tests {
             base: "https://streamingcommunity.test".into(),
             cdn: "https://cdn.streamingcommunity.test".into(),
             langs: ["it", "en"],
-            browse: Mutex::new(None),
+            pending: Mutex::default(),
         }
     }
 
@@ -454,9 +429,23 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_image_follows_the_site_to_its_new_domain() {
+        assert_eq!(
+            provider()
+                .moved_image("https://cdn.streamingcommunity.old/images/poster.webp")
+                .as_deref(),
+            Some("https://cdn.streamingcommunity.test/images/poster.webp")
+        );
+        assert_eq!(
+            provider().moved_image("https://elsewhere/poster.webp"),
+            None
+        );
+    }
+
+    #[test]
     fn parse_title_maps_fields() {
         let title = json!({
-            "id": 42, "name": "Dune", "slug": "dune", "type": "movie",
+            "id": 42, "name": "Dune", "slug": "dune", "type": "movie", "coming_soon": true,
             "original_name": "Dune: Part One", "score": "8.1",
             "translations": [
                 { "key": "release_date", "value": null },
@@ -465,6 +454,7 @@ mod tests {
             ],
             "images": [
                 { "type": "background", "filename": "bg.webp" },
+                { "type": "logo", "filename": "logo.svg" },
                 { "type": "poster" },
                 { "type": "poster", "filename": "poster.webp" }
             ]
@@ -487,6 +477,11 @@ mod tests {
             entry.backdrop_url.as_deref(),
             Some("https://cdn.streamingcommunity.test/images/bg.webp")
         );
+        assert_eq!(
+            entry.logo_url.as_deref(),
+            Some("https://cdn.streamingcommunity.test/images/logo.svg")
+        );
+        assert!(entry.coming_soon);
     }
 
     #[test]
@@ -506,6 +501,7 @@ mod tests {
             Some("https://cdn.streamingcommunity.test/images/logo.png")
         );
         assert_eq!(entry.backdrop_url, None);
+        assert!(!entry.coming_soon);
     }
 
     #[test]
@@ -556,67 +552,115 @@ mod tests {
     }
 
     #[test]
-    fn home_reads_unique_slider_titles() {
-        let page = json!({ "props": {
-            "sliders": [
-                { "titles": [{ "id": 1, "name": "A" }, { "id": 2, "name": "B" }] },
-                { "titles": [{ "id": 2, "name": "B" }, { "id": 3, "name": "C" }] }
-            ],
-            "titles": [{ "id": 9, "name": "Unused" }]
-        }});
-        let mut seen = HashSet::new();
-        let entries = provider().home(&page, &mut seen);
-        assert_eq!(ids(&entries), [1, 2, 3]);
-        assert!(entries.iter().all(|e| e.language == "it"));
-        assert_eq!(seen, HashSet::from([1, 2, 3]));
-    }
-
-    #[test]
-    fn home_falls_back_to_page_titles() {
-        let page = json!({ "props": {
-            "sliders": [{ "titles": [] }],
-            "titles": [{ "id": 4, "name": "D" }, { "id": 4, "name": "D" }]
-        }});
-        assert_eq!(ids(&provider().home(&page, &mut HashSet::new())), [4]);
+    fn sliders_become_shelves_that_know_where_they_go_on() {
+        let sliders = json!([
+            { "name": "trending", "label": "Hot", "titles": [
+                { "id": 1, "name": "A" }, { "id": 1, "name": "A" }, { "id": 2, "name": "B" }
+            ]},
+            { "name": "top10", "label": "Top 10", "titles": [{ "id": 2, "name": "B" }] },
+            { "name": "genre", "label": "Crime", "titles": [{ "id": 3, "name": "C" }] },
+            { "name": "genre", "label": "Empty", "titles": [] }
+        ]);
+        let shelves = provider().shelves(&sliders);
+        let page = |path, genre: Option<&str>| {
+            Some(Page {
+                path,
+                genre: genre.map(String::from),
+                number: 1,
+            })
+        };
+        let read: Vec<_> = shelves
+            .into_iter()
+            .map(|s| (s.title, s.kind, ids(&s.entries), s.next))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (
+                    "Hot".into(),
+                    ShelfKind::Trending,
+                    vec![1, 2],
+                    page("trending", None)
+                ),
+                ("Top 10".into(), ShelfKind::Ranked, vec![2], None),
+                (
+                    "Crime".into(),
+                    ShelfKind::Plain,
+                    vec![3],
+                    page("genre", Some("Crime"))
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
-    async fn catalog_more_reuses_catalog_genres_and_skips_failed_pages() {
+    async fn a_search_that_fails_and_finds_nothing_is_an_error() {
+        let (base, _) = serve(&[(404, ""), (404, "")]).await;
+        let provider = StreamingCommunity { base, ..provider() };
+        assert!(provider.search("dark").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_home_without_rows_asks_for_the_next_and_again_for_a_failed_batch() {
         let (base, requests) = serve(&[
             (
                 200,
-                r#"<div id="app" data-page='{"props":{"titles":[{"id":1,"name":"A"}],"genres":[{"name":"Drama"}]}}'></div>"#,
+                r#"<div id="app" data-page='{"props":{"genres":[{"name":"g1"},{"name":"g2"},{"name":"g3"},{"name":"g4"},{"name":"g5"},{"name":"g6"},{"name":"g7"},{"name":"g8"},{"name":"g9"},{"name":"g10"},{"name":"g11"},{"name":"g12"}]}}'></div>"#,
             ),
-            (200, r#"[{"titles":[{"id":2,"name":"B"}]}]"#),
-            (200, "[]"),
             (404, ""),
-            (200, r#"{"titles":[{"id":3,"name":"C"}]}"#),
-            (200, r#"{"titles":[]}"#),
-            (200, r#"{"titles":[]}"#),
+            (200, "[]"),
+            (
+                200,
+                r#"[{"name":"genre","label":"g12","titles":[{"id":2,"name":"B"}]}]"#,
+            ),
+            (
+                200,
+                r#"[{"name":"genre","label":"g1","titles":[{"id":1,"name":"A"}]}]"#,
+            ),
         ])
         .await;
         let provider = StreamingCommunity { base, ..provider() };
-        assert_eq!(ids(&provider.catalog().await.unwrap()), [1, 2]);
-        assert!(provider.catalog_more().await.is_err());
-        assert_eq!(ids(&provider.catalog_more().await.unwrap()), [3]);
-        assert!(provider.catalog_more().await.unwrap().is_empty());
+        assert!(provider.catalog().await.is_err());
+        assert_eq!(provider.catalog_more().await.unwrap()[0].title, "g12");
+        assert_eq!(provider.catalog_more().await.unwrap()[0].title, "g1");
+        assert_eq!(provider.catalog_more().await.unwrap(), []);
         let requests = requests.lock().unwrap();
-        assert!(requests[1].contains(r#""genre":"Drama""#));
-        let paths: Vec<_> = requests
-            .iter()
-            .map(|r| r.split(' ').nth(1).unwrap_or_default().to_owned())
-            .collect();
+        assert_eq!(requests.len(), 5);
+        for asked in [&requests[1], &requests[4]] {
+            assert!(asked.starts_with("POST /api/sliders/fetch?lang=it "));
+            assert!(asked.contains(r#""name":"upcoming""#));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shelf_goes_on_until_a_page_is_not_full() {
+        const FULL: &str = concat!(
+            r#"{"titles":[{"id":1,"name":"A"}"#,
+            ",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+            ",0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"
+        );
+        let (base, requests) = serve(&[
+            (200, FULL),
+            (200, FULL),
+            (200, r#"{"titles":[{"id":2,"name":"B"}]}"#),
+        ])
+        .await;
+        let provider = StreamingCommunity { base, ..provider() };
+        let page = |number| Page {
+            path: "genre",
+            genre: Some("Drama".into()),
+            number,
+        };
+        let (titles, next) = provider.browse(&page(1)).await.unwrap();
+        assert_eq!((ids(&titles), next), (vec![1], Some(page(2))));
         assert_eq!(
-            paths,
-            [
-                "/it",
-                "/api/sliders/fetch?lang=it",
-                "/api/sliders/fetch?lang=en",
-                "/it/browse/trending?lang=it&page=1",
-                "/it/browse/trending?lang=it&page=2",
-                "/it/browse/latest?lang=it&page=1",
-                "/it/browse/genre?lang=it&page=1&g=Drama"
-            ]
+            provider.browse(&page(BROWSE_MAX_PAGES)).await.unwrap().1,
+            None
+        );
+        assert_eq!(provider.browse(&page(2)).await.unwrap().1, None);
+        assert_eq!(
+            requests.lock().unwrap()[0].split(' ').nth(1),
+            Some("/it/browse/genre?lang=it&page=1&g=Drama")
         );
     }
 
@@ -624,13 +668,13 @@ mod tests {
     async fn an_english_interface_reads_english_titles_first() {
         let (base, requests) = serve(&[(
             200,
-            r#"<div id="app" data-page='{"props":{"titles":[{"id":1,"name":"A"}]}}'></div>"#,
+            r#"<div id="app" data-page='{"props":{"sliders":[{"name":"latest","label":"New","titles":[{"id":1,"name":"A"}]}]}}'></div>"#,
         )])
         .await;
         let provider =
             StreamingCommunity::new(Http::new(std::time::Duration::from_secs(1)), base, Lang::En);
-        let entries = provider.catalog().await.unwrap();
-        assert_eq!(entries[0].language, "en");
+        let shelves = provider.catalog().await.unwrap();
+        assert_eq!(shelves[0].entries[0].language, "en");
         assert_eq!(requests.lock().unwrap()[0].split(' ').nth(1), Some("/en"));
     }
 
@@ -711,8 +755,7 @@ mod tests {
 
     #[test]
     fn slider_requests_respect_the_server_limit() {
-        let genres: Vec<String> = (0..13).map(|i| format!("g{i}")).collect();
-        let requests: Vec<Value> = slider_requests(&genres).collect();
+        let requests = slider_requests((0..12).map(|i| format!("g{i}")).collect());
         assert_eq!(requests.len(), 3);
         assert!(
             requests
@@ -721,9 +764,8 @@ mod tests {
         );
         assert_eq!(
             requests[2],
-            json!({ "sliders": [{ "name": "genre", "genre": "g12" }] })
+            json!({ "sliders": [{ "name": "genre", "genre": "g11" }] })
         );
-        assert_eq!(slider_requests(&[]).count(), 0);
     }
 
     #[test]
@@ -746,30 +788,5 @@ mod tests {
             Some("https://c")
         );
         assert!(iframe_src("<p></p>").is_none());
-    }
-
-    #[test]
-    fn browse_pages_through_sections() {
-        let mut browse = Browse::new(vec!["Drama".into()]);
-        assert_eq!(browse.current(), Some(("trending", None, 1)));
-        browse.advance(BROWSE_PAGE_SIZE);
-        assert_eq!(browse.current(), Some(("trending", None, 2)));
-        browse.advance(BROWSE_PAGE_SIZE - 1);
-        assert_eq!(browse.current(), Some(("latest", None, 1)));
-        browse.advance(0);
-        assert_eq!(browse.current(), Some(("genre", Some("Drama".into()), 1)));
-        browse.advance(0);
-        assert_eq!(browse.current(), None);
-    }
-
-    #[test]
-    fn browse_stops_at_page_limit() {
-        let mut browse = Browse::new(Vec::new());
-        for _ in 1..BROWSE_MAX_PAGES {
-            browse.advance(BROWSE_PAGE_SIZE);
-        }
-        assert_eq!(browse.current(), Some(("trending", None, BROWSE_MAX_PAGES)));
-        browse.advance(BROWSE_PAGE_SIZE);
-        assert_eq!(browse.current(), Some(("latest", None, 1)));
     }
 }

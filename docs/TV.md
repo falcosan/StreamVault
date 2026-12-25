@@ -215,14 +215,14 @@ TV and Fire TV alike, because what changes between versions is the web bundle
 
 ## Remote
 
-| Key                     | Browsing                                        | Player                                                                            |
-| ----------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------- |
-| Arrows                  | move focus                                      | Left/Right on the progress bar seek 10 s; Down to the buttons, Up back to the bar |
-| OK                      | open the focused item                           | play/pause on the progress bar, otherwise press the focused button                |
-| Return / Back           | back; on Home back to the top first, then exits | close the track menu, otherwise stop                                              |
-| Play/Pause, Play, Pause |                                                 | play/pause                                                                        |
-| Rewind, Fast forward    |                                                 | seek 30 s                                                                         |
-| Stop                    |                                                 | stop                                                                              |
+| Key                     | Browsing                                                             | Player                                                                            |
+| ----------------------- | -------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Arrows                  | move focus; Left/Right past the slideshow's buttons change its title | Left/Right on the progress bar seek 10 s; Down to the buttons, Up back to the bar |
+| OK                      | open the focused item                                                | play/pause on the progress bar, otherwise press the focused button                |
+| Return / Back           | back; on Home back to the top first, then exits                      | close the track menu, otherwise stop                                              |
+| Play/Pause, Play, Pause |                                                                      | play/pause                                                                        |
+| Rewind, Fast forward    |                                                                      | seek 30 s                                                                         |
+| Stop                    |                                                                      | stop                                                                              |
 
 Search: OK on the magnifier opens the TV keyboard, _Done_ searches, _Cancel_
 or Return closes it.

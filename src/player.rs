@@ -2,7 +2,7 @@ use crate::app::{AppState, cancel, restart};
 use crate::i18n::{Lang, Text, text};
 use crate::platform::{self, focus};
 use crate::prefs::PlayerPrefs;
-use crate::time::{now_ms, sleep};
+use crate::time::sleep;
 use crate::watch;
 use dioxus::core::Task;
 use dioxus::document::{Eval, EvalError};
@@ -19,6 +19,7 @@ const PROGRESS_SECONDS: f64 = 10.0;
 const SCRUB_DELAY: Duration = Duration::from_millis(600);
 const SCRUB_TOLERANCE: f64 = 1.0;
 const STEP_INTERVAL: Duration = Duration::from_millis(200);
+const AUDIBLE: f64 = 0.2;
 pub const OSD_SECONDS: u64 = 4;
 pub const SEEK_SECONDS: f64 = 10.0;
 
@@ -114,8 +115,57 @@ pub struct Status {
     pub duration: f64,
     pub paused: bool,
     pub waiting: bool,
-    pub fullscreen: bool,
+    pub buffered: f64,
     pub castable: bool,
+}
+
+impl Status {
+    pub fn percent(&self, time: f64) -> f64 {
+        if self.duration > 0.0 {
+            time / self.duration * 100.0
+        } else {
+            0.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Sound {
+    volume: f64,
+    muted: bool,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self {
+            volume: 1.0,
+            muted: false,
+        }
+    }
+}
+
+impl Sound {
+    pub fn level(self) -> f64 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
+    fn at(self, level: f64) -> Self {
+        Self {
+            volume: if level > 0.0 {
+                level
+            } else {
+                self.volume.max(AUDIBLE)
+            },
+            muted: level <= 0.0,
+        }
+    }
+
+    fn toggled(self) -> Self {
+        Self {
+            muted: !self.muted,
+            ..self
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -126,6 +176,7 @@ enum Command<'a> {
         start: f64,
         prefs: &'a PlayerPrefs,
         languages: [&'static [&'static str]; 2],
+        sound: Sound,
         generation: u32,
     },
     Detach,
@@ -136,6 +187,9 @@ enum Command<'a> {
     Select {
         menu: Menu,
         index: i32,
+    },
+    Sound {
+        sound: Sound,
     },
     Fullscreen,
     Cast,
@@ -148,18 +202,21 @@ enum Event {
     Tracks(Tracks),
     Ended,
     Failed { reason: String },
+    Fullscreen { on: bool },
 }
 
 #[derive(Deserialize)]
 struct Message {
-    generation: u32,
+    generation: Option<u32>,
     #[serde(flatten)]
     event: Event,
 }
 
 impl Message {
     fn current(self, generation: u32) -> Option<Event> {
-        (self.generation == generation).then_some(self.event)
+        self.generation
+            .is_none_or(|own| own == generation)
+            .then_some(self.event)
     }
 }
 
@@ -215,14 +272,16 @@ impl Streak {
 #[derive(Clone, Copy, Default)]
 pub struct Player {
     pub osd: Signal<bool>,
+    pub idle: Signal<bool>,
     pub menu: Signal<Option<Menu>>,
     pub status: Signal<Status>,
+    pub sound: Signal<Sound>,
+    pub is_fullscreen: Signal<bool>,
     pub tracks: Signal<Tracks>,
     pub scrub: Signal<Option<Scrub>>,
     pending: CopyValue<Option<Task>>,
     streak: CopyValue<Option<Streak>>,
     generation: CopyValue<u32>,
-    last_input: CopyValue<u64>,
     channel: CopyValue<Option<Eval>>,
 }
 
@@ -251,10 +310,13 @@ impl Player {
                     {
                         self.scrub.set(None);
                     }
+                    if status.paused {
+                        self.idle.set(false);
+                    }
                     self.status.set(status);
-                    let tick = (status.time / PROGRESS_SECONDS) as u64;
-                    if status.paused || saved != Some(tick) {
-                        saved = Some(tick);
+                    let point = ((status.time / PROGRESS_SECONDS) as u64, status.paused);
+                    if saved != Some(point) {
+                        saved = Some(point);
                         app.progress(status.time, status.duration);
                     }
                     if !status.paused
@@ -269,18 +331,19 @@ impl Player {
                     app.finished();
                     focus("#control-next");
                 }
-                Event::Failed { reason } => app.report(text().playback_failed, reason),
+                Event::Fullscreen { on } => self.is_fullscreen.set(on),
+                Event::Failed { reason } => app.playback_failed(text().playback_failed, reason),
             }
         }
     }
 
-    pub fn attach(mut self, url: &str, start: f64, prefs: &PlayerPrefs) {
-        self.last_input.set(now_ms());
+    pub fn attach(self, url: &str, start: f64, prefs: &PlayerPrefs) {
         self.send(Command::Attach {
             url,
             start,
             prefs,
             languages: [Lang::current().codes(), Lang::En.codes()],
+            sound: *self.sound.peek(),
             generation: *self.generation.peek(),
         });
     }
@@ -300,9 +363,7 @@ impl Player {
 
     pub fn wake(mut self) -> bool {
         self.osd.toggle();
-        let now = now_ms();
-        let last = std::mem::replace(&mut *self.last_input.write(), now);
-        now.saturating_sub(last) > OSD_SECONDS * 1000
+        self.idle.replace(false)
     }
 
     pub fn toggle(self) {
@@ -320,12 +381,16 @@ impl Player {
         let Some(streak) = Streak::next(previous, by > 0.0, Instant::now()) else {
             return;
         };
+        self.step(by * streak.boost());
         self.streak.set(Some(streak));
+    }
+
+    pub fn step(self, by: f64) {
         let from = self
             .scrub
             .peek()
             .map_or(self.status.peek().time, |scrub| scrub.to);
-        self.scrub_to(from + by * streak.boost());
+        self.scrub_to(from + by);
     }
 
     pub fn scrub_to(mut self, time: f64) {
@@ -335,6 +400,7 @@ impl Player {
         };
         let scrub = Scrub::next(*self.scrub.peek(), status.time, to);
         self.scrub.set(Some(scrub));
+        self.streak.set(None);
         restart(self.pending, async move {
             sleep(SCRUB_DELAY).await;
             self.pending.set(None);
@@ -358,6 +424,21 @@ impl Player {
         if let Some(scrub) = *self.scrub.peek() {
             self.send(Command::SeekTo { time: scrub.to });
         }
+    }
+
+    pub fn volume(self, level: f64) {
+        let sound = self.sound.peek().at(level);
+        self.play_at(sound);
+    }
+
+    pub fn mute(self) {
+        let sound = self.sound.peek().toggled();
+        self.play_at(sound);
+    }
+
+    fn play_at(mut self, sound: Sound) {
+        self.sound.set(sound);
+        self.send(Command::Sound { sound });
     }
 
     pub fn fullscreen(self) {
@@ -605,7 +686,7 @@ mod tests {
     #[test]
     fn events_parse_the_player_script_messages() {
         let parse = |value| serde_json::from_value::<Event>(value).unwrap();
-        let status = json!({"type": "status", "time": 5.5, "duration": 60, "paused": false, "waiting": true, "fullscreen": true, "castable": true});
+        let status = json!({"type": "status", "time": 5.5, "duration": 60, "paused": false, "waiting": true, "buffered": 20, "castable": true});
         assert!(matches!(
             parse(status),
             Event::Status(Status {
@@ -613,7 +694,7 @@ mod tests {
                 duration: 60.0,
                 paused: false,
                 waiting: true,
-                fullscreen: true,
+                buffered: 20.0,
                 castable: true
             })
         ));
@@ -628,7 +709,7 @@ mod tests {
     #[test]
     fn only_events_of_the_current_playback_are_kept() {
         let message = |generation| {
-            let status = json!({"type": "status", "time": 5, "duration": 60, "paused": false, "waiting": false, "fullscreen": false, "castable": false, "generation": generation});
+            let status = json!({"type": "status", "time": 5, "duration": 60, "paused": false, "waiting": false, "buffered": 0, "castable": false, "generation": generation});
             serde_json::from_value::<Message>(status).unwrap()
         };
         assert!(matches!(
@@ -636,6 +717,13 @@ mod tests {
             Some(Event::Status(Status { duration: 60.0, .. }))
         ));
         assert!(message(2).current(3).is_none());
+        let window = json!({"type": "fullscreen", "on": true});
+        assert!(matches!(
+            serde_json::from_value::<Message>(window)
+                .unwrap()
+                .current(3),
+            Some(Event::Fullscreen { on: true })
+        ));
     }
 
     #[test]
@@ -657,6 +745,21 @@ mod tests {
     }
 
     #[test]
+    fn mute_silences_and_brings_the_sound_back() {
+        let low = Sound {
+            volume: 0.4,
+            muted: false,
+        };
+        assert_eq!((low.level(), low.toggled().level()), (0.4, 0.0));
+        assert_eq!(low.toggled().toggled(), low);
+        assert_eq!(low.at(0.0).level(), 0.0);
+        assert_eq!(low.at(0.0).toggled(), low);
+        assert_eq!(low.at(0.05).at(0.0).toggled().level(), AUDIBLE);
+        assert_eq!(low.at(0.05).toggled().toggled().level(), 0.05);
+        assert_eq!(low.toggled().at(0.7).level(), 0.7);
+    }
+
+    #[test]
     fn commands_serialize_for_the_player_script() {
         let prefs = PlayerPrefs::default();
         let attach = Command::Attach {
@@ -664,6 +767,7 @@ mod tests {
             start: 3.0,
             prefs: &prefs,
             languages: [Lang::It.codes(), Lang::En.codes()],
+            sound: Sound::default(),
             generation: 4,
         };
         let attach = serde_json::to_value(&attach).unwrap();
@@ -683,6 +787,13 @@ mod tests {
             })
             .unwrap(),
             json!({"type": "select", "menu": "subtitles", "index": -1})
+        );
+        assert_eq!(
+            serde_json::to_value(Command::Sound {
+                sound: Sound::default()
+            })
+            .unwrap(),
+            json!({"type": "sound", "sound": {"volume": 1.0, "muted": false}})
         );
         assert_eq!(
             serde_json::to_value(Command::Cast).unwrap(),
@@ -763,6 +874,7 @@ mod tests {
             const listeners = {};
             const video = {
               paused: true,
+              buffered: [],
               addEventListener: (name, listener) => (listeners[name] = listener),
               removeEventListener: (name) => delete listeners[name],
             };
@@ -786,6 +898,21 @@ mod tests {
                     }})()"#
                 )),
                 json!([[0, 1, 0], [1, 1, 1]])
+            );
+        }
+
+        #[test]
+        fn a_failed_video_keeps_its_time_when_the_browser_empties_it() {
+            assert_eq!(
+                eval(&format!(
+                    r#"(() => {{{FAKE_HLS}
+                        sent.length = 0;
+                        fire("error", {{ fatal: true, type: "network", details: "cut" }});
+                        listeners.timeupdate?.();
+                        return sent.map((event) => event.type);
+                    }})()"#
+                )),
+                json!(["failed"])
             );
         }
 
@@ -881,7 +1008,7 @@ mod tests {
                         const target = (object) => Object.assign(object, { addEventListener: (name, listener) => (listeners[name] = listener), removeEventListener() {} });
                         globalThis.document = { addEventListener() {}, removeEventListener() {} };
                         const audioTracks = target([{ language: "ita", enabled: true }, { language: "eng", enabled: false }]);
-                        const video = target({ audioTracks, play: async () => {}, removeAttribute() {}, load() {} });
+                        const video = target({ audioTracks, buffered: [], play: async () => {}, removeAttribute() {}, load() {} });
                         const prefs = { audio_lang: "", subtitle_lang: "", subtitles_on: false, speed: 1 };
                         const session = attach(video, "movie.mp4", 0, prefs, [["es", "spa"], ["en", "eng"]], () => {});
                         const enabled = () => audioTracks.findIndex((t) => t.enabled);
@@ -909,7 +1036,7 @@ mod tests {
                             watchAvailability: async (callback) => (available = callback),
                             cancelWatchAvailability: async () => (available = undefined),
                         };
-                        const video = { remote, readyState: 0, addEventListener: (name, listener) => (listeners[name] = listener), removeEventListener() {}, play: async () => {}, removeAttribute() {}, load() {} };
+                        const video = { remote, buffered: [], readyState: 0, addEventListener: (name, listener) => (listeners[name] = listener), removeEventListener() {}, play: async () => {}, removeAttribute() {}, load() {} };
                         const prefs = { audio_lang: "", subtitle_lang: "", subtitles_on: false, speed: 1 };
                         const session = attach(video, "movie.mp4", 0, prefs, [], (event) => sent.push(event));
                         const idle = sent.at(-1).castable;
@@ -926,25 +1053,54 @@ mod tests {
             );
         }
 
+        fn after(commands: &str, result: &str) -> Value {
+            eval(&format!(
+                r#"(async () => {{
+                    const calls = [];
+                    const remote = {{ watchAvailability: async () => {{}}, cancelWatchAvailability: async () => {{}}, prompt: async () => calls.push("picker") }};
+                    const video = {{ remote, buffered: [], addEventListener() {{}}, removeEventListener() {{}}, play: async () => {{}}, removeAttribute() {{}}, load() {{}} }};
+                    globalThis.document = {{ addEventListener() {{}}, removeEventListener() {{}}, querySelector: () => video, fullscreenElement: video, exitFullscreen: async () => calls.push("window") }};
+                    const prefs = {{ audio_lang: "", subtitle_lang: "", subtitles_on: false, speed: 1 }};
+                    const commands = [{{ type: "attach", url: "movie.mp4", start: 0, prefs, languages: [], sound: {{ volume: 0.4, muted: true }}, generation: 1 }}, {commands}];
+                    let drained;
+                    const idle = new Promise((resolve) => (drained = resolve));
+                    control({{ send() {{}}, recv: () => (commands.length ? Promise.resolve(commands.shift()) : (drained(), new Promise(() => {{}}))) }});
+                    await idle;
+                    return {result};
+                }})()"#
+            ))
+        }
+
         #[test]
         fn the_cast_command_opens_the_device_picker() {
+            assert_eq!(after(r#"{ type: "cast" }"#, "calls"), json!(["picker"]));
+        }
+
+        #[test]
+        fn full_screen_can_be_left_after_the_video_fails() {
+            let failed = r#"{ type: "detach" }, { type: "fullscreen" }"#;
+            assert_eq!(after(failed, "calls"), json!(["window"]));
+        }
+
+        #[test]
+        fn a_video_starts_at_the_chosen_sound_and_follows_its_changes() {
+            let sound = |commands: &str| after(commands, "[video.volume, video.muted]");
+            assert_eq!(sound(""), json!([0.4, true]));
+            let louder = r#"{ type: "sound", sound: { volume: 0.7, muted: false } }"#;
+            assert_eq!(sound(louder), json!([0.7, false]));
+        }
+
+        #[test]
+        fn the_loaded_part_is_the_one_being_played() {
             assert_eq!(
                 eval(
-                    r#"(async () => {
-                        const prompts = [];
-                        const remote = { watchAvailability: async () => {}, cancelWatchAvailability: async () => {}, prompt: async () => prompts.push("picker") };
-                        const video = { remote, addEventListener() {}, removeEventListener() {}, play: async () => {}, removeAttribute() {}, load() {} };
-                        globalThis.document = { addEventListener() {}, removeEventListener() {}, querySelector: () => video };
-                        const prefs = { audio_lang: "", subtitle_lang: "", subtitles_on: false, speed: 1 };
-                        const commands = [{ type: "attach", url: "movie.mp4", start: 0, prefs, languages: [], generation: 1 }, { type: "cast" }];
-                        let drained;
-                        const idle = new Promise((resolve) => (drained = resolve));
-                        control({ send() {}, recv: () => (commands.length ? Promise.resolve(commands.shift()) : (drained(), new Promise(() => {}))) });
-                        await idle;
-                        return prompts;
+                    r#"(() => {
+                        const parts = [[0, 10], [20, 30]];
+                        const buffered = { length: 2, start: (i) => parts[i][0], end: (i) => parts[i][1] };
+                        return [5, 15, 25].map((currentTime) => bufferedTo({ buffered, currentTime }));
                     })()"#
                 ),
-                json!(["picker"])
+                json!([10, 0, 30])
             );
         }
 

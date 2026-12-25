@@ -26,6 +26,9 @@ const SEEK_BAR: &str = "#seek";
 const OSD: &str = ".player-osd *";
 const CONTROLS: &str = ".player-controls";
 const MENU: &str = ".player-menu";
+const RETRY: &str = ".player-failed button";
+const PREVIOUS_TITLE: &str = ".billboard:focus-within .shelf-arrow.back";
+const NEXT_TITLE: &str = ".billboard:focus-within .shelf-arrow.next";
 const LANGUAGE_MENU: &str = ".language-menu";
 
 pub fn launch(app: fn() -> Element) {
@@ -60,7 +63,7 @@ impl Device {
 
 pub fn use_device(app: AppState) {
     use_hook(move || {
-        remote::install(move |key| handle(app, key));
+        remote::install(move |key, held| handle(app, key, held));
         pause_when_hidden(app);
     });
     use_future(update::confirm);
@@ -80,7 +83,7 @@ pub fn EntryActions(entry: MediaEntry, season: Option<u32>, episode: Option<Epis
     VNode::empty()
 }
 
-fn handle(app: AppState, key: Key) -> bool {
+fn handle(app: AppState, key: Key, held: bool) -> bool {
     if remote::editing() {
         return match key {
             Key::Select | Key::Done => {
@@ -110,7 +113,7 @@ fn handle(app: AppState, key: Key) -> bool {
         return player(app, key);
     }
     match key {
-        Key::Move(direction) => remote::navigate(direction),
+        Key::Move(direction) => remote::navigate(direction) || (!held && turn(direction)),
         Key::Select if remote::is_focused("#search-go") => remote::focus("#search-input"),
         Key::Select => remote::activate(),
         Key::Back => app.back() || remote::back_to_top() || remote::exit(),
@@ -118,17 +121,31 @@ fn handle(app: AppState, key: Key) -> bool {
     }
 }
 
+fn turn(direction: Direction) -> bool {
+    match direction {
+        Direction::Left => remote::press(PREVIOUS_TITLE),
+        Direction::Right => remote::press(NEXT_TITLE),
+        Direction::Up | Direction::Down => false,
+    }
+}
+
 fn player(app: AppState, key: Key) -> bool {
     let player = app.player;
     let idle = player.wake();
-    let attached = app
+    let (attached, failed) = app
         .playback
         .peek()
         .as_ref()
-        .is_some_and(|p| p.url.is_some());
+        .map_or((false, false), |p| (p.url.is_some(), p.failed.is_some()));
     if !attached {
-        if matches!(key, Key::Back | Key::Stop) {
-            app.back();
+        match key {
+            Key::Back | Key::Stop => {
+                app.back();
+            }
+            Key::Select if failed => {
+                remote::press(RETRY);
+            }
+            _ => {}
         }
         return true;
     }
@@ -147,7 +164,7 @@ fn player(app: AppState, key: Key) -> bool {
             key => transport(app, key),
         };
     }
-    if (idle && !player.status.peek().paused) || !remote::is_focused(OSD) {
+    if idle || !remote::is_focused(OSD) {
         remote::focus(SEEK_BAR);
         if matches!(key, Key::Move(Direction::Up | Direction::Down)) {
             return true;

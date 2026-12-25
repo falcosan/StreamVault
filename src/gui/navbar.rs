@@ -36,7 +36,12 @@ pub fn Navbar() -> Element {
                     placeholder: t.search_placeholder,
                     aria_label: t.search,
                     value: "{query}",
-                    oninput: move |e| query.set(e.value()),
+                    oninput: move |e| {
+                        query.set(e.value());
+                        if cfg!(feature = "desktop") {
+                            app.search_typed();
+                        }
+                    },
                     onkeydown: move |e: KeyboardEvent| {
                         if e.key() == Key::Enter {
                             app.search();
@@ -47,7 +52,6 @@ pub fn Navbar() -> Element {
                     id: "search-go",
                     class: "search-go",
                     aria_label: t.submit_search,
-                    disabled: *app.search.busy.read(),
                     onclick: move |_| {
                         if query.peek().trim().is_empty() {
                             focus("#search-input");

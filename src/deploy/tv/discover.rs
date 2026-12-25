@@ -231,7 +231,7 @@ pub fn local_ip(remote: Ipv4Addr) -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
     use crate::check::serve;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     #[tokio::test]
     async fn devices_are_told_apart_by_their_open_ports() {
@@ -297,12 +297,9 @@ mod tests {
     async fn only_listening_ports_are_reported_open() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let open = listener.local_addr().unwrap().port();
-        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let silent = TcpSocket::new_v4().unwrap();
+        silent.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let closed = silent.local_addr().unwrap().port();
         let found = open_ports(&[Ipv4Addr::LOCALHOST], &[open, closed]).await;
         assert_eq!(found.get(&Ipv4Addr::LOCALHOST), Some(&vec![open]));
     }
