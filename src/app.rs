@@ -10,7 +10,7 @@ use crate::search;
 use crate::sync::{self, Replica};
 use crate::time::{now_ms, sleep};
 use crate::watch::{self, WatchItem};
-use dioxus::core::{Task, spawn_forever};
+use dioxus::core::{Task, queue_effect, spawn_forever};
 use dioxus::prelude::*;
 use futures::future::{FutureExt, LocalBoxFuture, Shared};
 use std::collections::HashMap;
@@ -293,7 +293,6 @@ impl AppState {
             match self.providers().await.search(&query).await {
                 Ok(found) => {
                     let found = search::rank(found, &query);
-                    self.scrolls.write().remove(&Screen::Search);
                     self.search.answer(query, found);
                 }
                 Err(e) => {
@@ -301,13 +300,18 @@ impl AppState {
                     self.report(text().search_failed, e);
                 }
             }
+            queue_effect(move || {
+                self.scrolls.write().remove(&Screen::Search);
+            });
         });
     }
 
     pub fn restore_scroll(self) {
         let top = self.scrolls.peek().get(&*self.screen.peek()).copied();
         document::eval(&format!(
-            "document.querySelector('.content').scrollTop = {};",
+            "const content = document.querySelector('.content');
+            content.scrollTop = {};
+            content.dispatchEvent(new Event('scroll'));",
             top.unwrap_or_default()
         ));
     }
@@ -1011,15 +1015,14 @@ pub fn App() -> Element {
                     }
                 }
             }
-            main {
-                class: "content",
-                onscroll: move |e: Event<ScrollData>| {
+            {content(
+                screen,
+                move |e| {
                     let top = e.scroll_top();
                     let scrolled = top > SCROLLED_AFTER;
                     if *app.catalog.scrolled.peek() != scrolled {
                         app.catalog.scrolled.set(scrolled);
                     }
-                    let screen = *app.screen.peek();
                     let before = app.scrolls.write().insert(screen, top);
                     if screen == Screen::Home
                         && before.is_none_or(|before| top > before)
@@ -1029,15 +1032,26 @@ pub fn App() -> Element {
                         app.load_more();
                     }
                 },
-                {page}
-            }
+                page,
+            )}
         }
+    }
+}
+
+fn content(
+    screen: Screen,
+    onscroll: impl FnMut(Event<ScrollData>) + 'static,
+    page: Element,
+) -> Element {
+    rsx! {
+        main { key: "{screen:?}", class: "content", onscroll, {page} }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dioxus::core::{Mutation, generation};
 
     fn with_search(test: impl FnOnce(Search)) {
         VirtualDom::new(|| rsx! {}).in_scope(ScopeId::ROOT, || test(Search::default()));
@@ -1085,6 +1099,24 @@ mod tests {
         );
         visit(&mut history, (Screen::Player, None, None), Screen::Details);
         assert_eq!(history, [(Screen::Home, None, None)]);
+    }
+
+    #[test]
+    fn a_new_screen_gets_its_own_scroll_container() {
+        let mut dom = VirtualDom::new(|| {
+            let screen = [Screen::Home, Screen::Home, Screen::Details][generation()];
+            rsx! { div { {content(screen, |_| {}, rsx! {})} } }
+        });
+        dom.rebuild_in_place();
+        let mut replaced = || {
+            dom.mark_dirty(ScopeId::APP);
+            let edits = dom.render_immediate_to_vec().edits;
+            edits
+                .iter()
+                .any(|edit| matches!(edit, Mutation::ReplaceWith { .. }))
+        };
+        assert!(!replaced());
+        assert!(replaced());
     }
 
     #[test]
