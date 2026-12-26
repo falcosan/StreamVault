@@ -1045,71 +1045,17 @@ svg {
   filter: drop-shadow(0 1px 6px rgba(0, 0, 0, 0.7));
 }
 
-.billboard-rail {
-  --thumb: clamp(42px, 4.4vw, 72px);
-  --step: calc(var(--thumb) + 10px);
-  position: absolute;
-  right: var(--gutter);
-  bottom: 76px;
-  width: calc(var(--rail) * var(--step) - 10px);
-  height: calc(var(--thumb) * 1.5);
-  clip-path: inset(-24px -4px);
+.billboard-art.current~.billboard-timer {
+  animation: billboard-time 9s;
 }
 
-.billboard-strip {
-  position: absolute;
-  inset: 0;
-  transform: translateX(calc(var(--slide) * -1 * var(--step)));
-  transition: transform 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
-}
-
-.billboard-thumb {
-  position: absolute;
-  inset: 0 auto 0 calc(var(--place) * var(--step));
-  width: var(--thumb);
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--blank);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
-  cursor: pointer;
-  filter: brightness(0.55);
-  transition: filter 0.3s;
-}
-
-.billboard-thumb:hover {
-  filter: none;
-}
-
-.billboard-thumb.current {
-  filter: none;
-  box-shadow:
-    0 0 0 2px white,
-    0 4px 14px rgba(0, 0, 0, 0.5);
-}
-
-.billboard-art.current~.billboard-rail .current::after {
-  content: "";
-}
-
-.billboard-thumb.current::after {
-  position: absolute;
-  inset: auto 0 0;
-  height: 4px;
-  background: var(--accent);
-  transform-origin: left;
-  animation: billboard-time 9s linear both;
-}
-
-.app.scrolled .billboard-thumb::after,
-.billboard-rail:hover .billboard-thumb::after,
-.shelf-arrow:hover~.billboard-rail .billboard-thumb::after,
-.hero-content:hover~.billboard-rail .billboard-thumb::after {
+.app.scrolled .billboard-timer,
+.shelf-arrow:hover~.billboard-timer,
+.hero-content:hover~.billboard-timer {
   animation-play-state: paused;
 }
 
-.billboard:has(:focus-visible) .billboard-thumb::after {
+.billboard:has(:focus-visible) .billboard-timer {
   animation-play-state: paused;
 }
 
@@ -1133,8 +1079,8 @@ svg {
 }
 
 @keyframes billboard-time {
-  from {
-    transform: scaleX(0);
+  to {
+    opacity: 0;
   }
 }
 
@@ -2253,7 +2199,7 @@ svg {
   .billboard-art.current,
   .billboard-art.leaving,
   .billboard-text>*,
-  .billboard-thumb::after,
+  .billboard-timer,
   .catalog-view,
   .details,
   .downloads-view {

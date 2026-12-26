@@ -1,5 +1,5 @@
 use super::details_view::{HeroTitle, play_action};
-use super::poster::{Art, Facts};
+use super::poster::Facts;
 use super::{BACK_ICON, PLAY_ICON};
 use crate::app::AppState;
 use crate::i18n::text;
@@ -7,11 +7,9 @@ use crate::providers::MediaEntry;
 use crate::watch;
 use dioxus::prelude::*;
 use std::collections::HashMap;
-use std::ops::Range;
 use std::time::Duration;
 use web_time::Instant;
 
-const RAIL: usize = 6;
 const REACTION: Duration = Duration::from_millis(400);
 
 #[component]
@@ -23,20 +21,18 @@ pub(super) fn Billboard(title: String, entries: Vec<MediaEntry>) -> Element {
     let mut passed = use_signal(|| None::<(MediaEntry, Instant)>);
     let t = text();
     let count = entries.len();
-    let place = slide();
-    let current = shown_at(place, count);
-    let (back, next) = (place - 1, place + 1);
-    let mut turn = move |to: i32| {
-        let index = shown_at(to, count);
+    let current = slide() % count;
+    let (back, next) = ((current + count - 1) % count, (current + 1) % count);
+    let mut turn = move |index: usize| {
         let ready = loaded.peek().get(&index) == Some(&true);
         let replaced = ready.then_some(current);
         let staged = stage(index, replaced, count);
         loaded.write().retain(|index, _| staged.contains(index));
         leaving.set(replaced);
-        slide.set(to);
+        slide.set(index);
     };
     let entry = entries[current].clone();
-    let (played, opened, passing) = (entry.clone(), entry.clone(), entry.clone());
+    let (played, opened) = (entry.clone(), entry.clone());
     let resume = watch::find(&app.watch.read(), &entry).cloned();
     let (play, _) = play_action(t, entry.is_movie(), resume.as_ref(), None);
     rsx! {
@@ -122,28 +118,14 @@ pub(super) fn Billboard(title: String, entries: Vec<MediaEntry>) -> Element {
                     onclick: move |_| turn(next),
                     span { class: "back-icon", dangerous_inner_html: BACK_ICON }
                 }
-                div {
-                    class: "billboard-rail",
-                    style: "--rail: {count.min(RAIL)}; --slide: {place};",
-                    aria_hidden: true,
-                    onanimationend: move |_| {
-                        passed.set(Some((passing.clone(), Instant::now())));
-                        turn(next);
-                    },
-                    div { class: "billboard-strip",
-                        for (thumb, entry) in rail(place).map(|at| (at, &entries[shown_at(at, count)])) {
-                            button {
-                                key: "{thumb}",
-                                class: if thumb == place { "billboard-thumb current" } else { "billboard-thumb" },
-                                style: "--place: {thumb};",
-                                tabindex: "-1",
-                                title: "{entry.name}",
-                                onclick: move |_| turn(thumb),
-                                if let Some(url) = &entry.image_url {
-                                    Art { url }
-                                }
-                            }
-                        }
+                for (index, passing) in [(current, entry.clone())] {
+                    div {
+                        key: "{index}",
+                        class: "billboard-timer",
+                        onanimationend: move |_| {
+                            passed.set(Some((passing.clone(), Instant::now())));
+                            turn(next);
+                        },
                     }
                 }
             }
@@ -192,15 +174,6 @@ fn stage(current: usize, leaving: Option<usize>, count: usize) -> Vec<usize> {
     slides
 }
 
-fn shown_at(place: i32, count: usize) -> usize {
-    place.rem_euclid(count as i32) as usize
-}
-
-fn rail(place: i32) -> Range<i32> {
-    let width = RAIL as i32;
-    place - width..place + 2 * width
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,15 +198,5 @@ mod tests {
         assert_eq!(stage(9, Some(4), 30), [4, 8, 9, 10]);
         assert_eq!(stage(0, Some(5), 2), [0, 1]);
         assert_eq!(stage(0, None, 1), [0]);
-    }
-
-    #[test]
-    fn the_rail_never_ends_and_keeps_the_thumbs_that_slide_out() {
-        let shown = |place| rail(place).map(|at| shown_at(at, 30)).collect::<Vec<_>>();
-        assert_eq!(shown(0)[..8], [24, 25, 26, 27, 28, 29, 0, 1]);
-        assert_eq!(shown(29)[6..12], [29, 0, 1, 2, 3, 4]);
-        assert_eq!(shown_at(-31, 30), 29);
-        let last_visible = 5;
-        assert!((0..6).all(|thumb| rail(last_visible).contains(&thumb)));
     }
 }

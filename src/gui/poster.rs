@@ -96,6 +96,10 @@ pub(super) fn Facts(entry: MediaEntry, children: Element) -> Element {
     }
 }
 
+pub(super) fn focus_key(shelf: usize, entry: &MediaEntry) -> String {
+    format!("entry-{shelf}-{}-{}", entry.provider, entry.id)
+}
+
 #[component]
 pub(super) fn PosterCard(
     entry: MediaEntry,
@@ -107,7 +111,7 @@ pub(super) fn PosterCard(
     rsx! {
         button {
             class: "poster-card",
-            "data-focus": "entry-{shelf}-{entry.provider}-{entry.id}",
+            "data-focus": focus_key(shelf, &entry),
             onclick: move |_| app.open(target.clone()),
             span { class: "poster-name", aria_hidden: true, "{entry.name}" }
             if let Some(url) = &entry.image_url {

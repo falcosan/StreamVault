@@ -1,7 +1,7 @@
 use super::CLOSE_ICON;
 use super::billboard::{Billboard, GhostBillboard};
 use super::details_view::time_left;
-use super::poster::Still;
+use super::poster::{self, Still};
 use super::shelf::{GhostShelf, TitleShelf, Track};
 use crate::app::AppState;
 use crate::i18n::text;
@@ -105,7 +105,8 @@ fn ContinueCard(item: WatchItem) -> Element {
                 class: "continue-remove",
                 aria_label: (text().remove_from_continue_watching)(&name),
                 onclick: move |_| {
-                    restore_focus(beside(&app.watch.peek(), key).map(focus_key));
+                    let shelves = app.catalog.shelves.peek();
+                    restore_focus(focus_after(&app.watch.peek(), key, &shelves));
                     app.remove_watch(key);
                 },
                 span { class: "close-icon", dangerous_inner_html: CLOSE_ICON }
@@ -118,12 +119,13 @@ fn focus_key((provider, id): (usize, u64)) -> String {
     format!("watch-{provider}-{id}")
 }
 
-fn beside(items: &[WatchItem], key: (usize, u64)) -> Option<(usize, u64)> {
+fn focus_after(items: &[WatchItem], key: (usize, u64), shelves: &[Shelf]) -> Option<String> {
     let at = items.iter().position(|item| item.entry.key() == key)?;
-    let next = items
-        .get(at + 1)
-        .or_else(|| items.get(at.checked_sub(1)?))?;
-    Some(next.entry.key())
+    let beside = items.get(at + 1).or_else(|| items.get(at.checked_sub(1)?));
+    match beside {
+        Some(item) => Some(focus_key(item.entry.key())),
+        None => Some(poster::focus_key(0, shelves.first()?.entries.first()?)),
+    }
 }
 
 fn episode_label(item: &WatchItem) -> Option<String> {
@@ -138,7 +140,7 @@ mod tests {
     use crate::watch::start_of;
 
     #[test]
-    fn a_removed_title_leaves_the_focus_on_the_one_beside_it() {
+    fn a_removed_title_leaves_the_focus_on_what_takes_its_place() {
         let item = |id| {
             let entry = MediaEntry {
                 id,
@@ -147,9 +149,15 @@ mod tests {
             start_of(entry, 1, Episode::numbered(1, ""))
         };
         let items = [item(1), item(2), item(3)];
-        assert_eq!(beside(&items, (0, 2)), Some((0, 3)));
-        assert_eq!(beside(&items, (0, 3)), Some((0, 2)));
-        assert_eq!(beside(&items[..1], (0, 1)), None);
+        let shelves = [Shelf {
+            entries: vec![item(4).entry],
+            ..Default::default()
+        }];
+        let after = |items, id| focus_after(items, (0, id), &shelves);
+        assert_eq!(after(&items, 2).as_deref(), Some("watch-0-3"));
+        assert_eq!(after(&items, 3).as_deref(), Some("watch-0-2"));
+        assert_eq!(after(&items[..1], 1).as_deref(), Some("entry-0-0-4"));
+        assert_eq!(focus_after(&items[..1], (0, 1), &[]), None);
     }
 
     #[test]

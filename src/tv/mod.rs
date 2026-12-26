@@ -26,6 +26,7 @@ const SEEK_BAR: &str = "#seek";
 const OSD: &str = ".player-osd *";
 const CONTROLS: &str = ".player-controls";
 const MENU: &str = ".player-menu";
+const SEARCH: &str = "#search-go";
 const RETRY: &str = ".player-failed button";
 const PREVIOUS_TITLE: &str = ".billboard:focus-within .shelf-arrow.back";
 const NEXT_TITLE: &str = ".billboard:focus-within .shelf-arrow.next";
@@ -87,11 +88,13 @@ fn handle(app: AppState, key: Key, held: bool) -> bool {
     if remote::editing() {
         return match key {
             Key::Select | Key::Done => {
-                remote::blur();
-                app.search();
+                remote::focus(SEARCH);
+                if app.search() {
+                    remote::enter_content();
+                }
                 true
             }
-            Key::Back | Key::Cancel => remote::focus("#search-go"),
+            Key::Back | Key::Cancel => remote::focus(SEARCH),
             _ => false,
         };
     }
@@ -114,7 +117,7 @@ fn handle(app: AppState, key: Key, held: bool) -> bool {
     }
     match key {
         Key::Move(direction) => remote::navigate(direction) || (!held && turn(direction)),
-        Key::Select if remote::is_focused("#search-go") => remote::focus("#search-input"),
+        Key::Select if remote::is_focused(SEARCH) => remote::focus("#search-input"),
         Key::Select => remote::activate(),
         Key::Back => app.back() || remote::back_to_top() || remote::exit(),
         _ => false,

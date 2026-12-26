@@ -1,8 +1,7 @@
 [package]
 name = "streamvault"
-version = "1.3.3"
+version = "1.3.4"
 edition = "2024"
-build = "src/build.rs"
 
 [features]
 default = ["desktop"]

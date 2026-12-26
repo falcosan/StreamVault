@@ -109,7 +109,7 @@ impl Playback {
 #[derive(Clone, Copy, Default)]
 pub struct Catalog {
     pub shelves: Signal<Vec<Shelf>>,
-    pub slide: Signal<i32>,
+    pub slide: Signal<usize>,
     pub loading: Signal<bool>,
     pub loading_more: Signal<bool>,
     pub offsets: CopyValue<HashMap<String, f64>>,
@@ -257,28 +257,32 @@ impl AppState {
         }
         self.error.set(None);
         platform::restore_focus(focus);
+        if cfg!(feature = "desktop") && screen == Screen::Search {
+            platform::focus("#search-input");
+        }
         self.screen.set(screen);
         true
     }
 
-    pub fn search(self) {
-        self.find(1, Duration::ZERO);
+    pub fn search(self) -> bool {
+        self.find(1, Duration::ZERO)
     }
 
     pub fn search_typed(self) {
         self.find(TYPED_ENOUGH, TYPING_PAUSE);
     }
 
-    fn find(self, at_least: usize, pause: Duration) {
+    fn find(self, at_least: usize, pause: Duration) -> bool {
         let query = self.search.query.peek().trim().to_owned();
         let next = self.search.look_up(&query, at_least, pause.is_zero());
         if next == Lookup::Ignore {
-            return;
+            return false;
         }
         self.navigate(Screen::Search);
         if next == Lookup::Ask {
             self.ask(query, pause);
         }
+        true
     }
 
     fn ask(mut self, query: String, pause: Duration) {

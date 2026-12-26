@@ -17,12 +17,13 @@ const MEDIA_KEYS: [&str; 6] = [
 ];
 const FOCUSABLE: &str =
     "button:not([disabled]):not([tabindex='-1']), input[type='range']:not([disabled])";
-const RESTORABLE: &str = "[data-focus]";
+const RESTORABLE: &str = ".content [data-focus]";
 const EDITABLE: &str = "input:not([type='range'])";
 const CONTENT: &str = ".content";
 const NAVBAR: &str = ".navbar";
 const GROUP: &str = "[role='group'], .hero-actions";
 const SELECTED: &str = "[aria-pressed='true'], .hero-play";
+const CARD: &str = ".continue-card";
 const ROW_WEIGHT: f64 = 20.0;
 
 #[wasm_bindgen]
@@ -84,6 +85,10 @@ fn key(code: u32, name: &str) -> Option<Key> {
         (65385, _) => Key::Cancel,
         _ => return None,
     })
+}
+
+fn repeats(key: Key) -> bool {
+    matches!(key, Key::Move(_) | Key::Rewind | Key::FastForward)
 }
 
 #[derive(Clone, Copy)]
@@ -172,10 +177,18 @@ pub fn install(mut handle: impl FnMut(Key, bool) -> bool + 'static) {
         let Some(key) = key(event.key_code(), &event.key()) else {
             return;
         };
-        PENDING.set(None);
-        if handle(key, event.repeat()) {
+        let held = event.repeat();
+        if held && !repeats(key) {
             event.prevent_default();
             event.stop_propagation();
+            return;
+        }
+        let pending = PENDING.take();
+        if handle(key, held) {
+            event.prevent_default();
+            event.stop_propagation();
+        } else {
+            PENDING.set(pending);
         }
     });
     if let Some(window) = web_sys::window() {
@@ -255,12 +268,6 @@ pub fn focus(selector: &str) -> bool {
     find(selector).inspect(reveal).is_some()
 }
 
-pub fn blur() {
-    if let Some(element) = focused() {
-        let _ = element.blur();
-    }
-}
-
 pub fn is_focused(selector: &str) -> bool {
     focused().is_some_and(|element| element.matches(selector).unwrap_or(false))
 }
@@ -274,22 +281,15 @@ pub fn focus_key() -> Option<String> {
 }
 
 pub fn restore(key: Option<String>) {
-    PENDING.set(key);
+    PENDING.set(key.map(|key| format!("[data-focus=\"{key}\"]")));
+}
+
+pub fn enter_content() {
+    PENDING.set(Some(RESTORABLE.to_owned()));
 }
 
 pub fn back_to_top() -> bool {
-    let Some(content) = find(CONTENT) else {
-        return false;
-    };
-    if content.scroll_top() <= 0 {
-        return false;
-    }
-    content
-        .query_selector(RESTORABLE)
-        .ok()
-        .flatten()
-        .inspect(reveal)
-        .is_some()
+    find(CONTENT).is_some_and(|content| content.scroll_top() > 0) && focus(RESTORABLE)
 }
 
 pub fn exit() -> bool {
@@ -299,8 +299,8 @@ pub fn exit() -> bool {
 }
 
 fn settle() {
-    if let Some(key) = PENDING.with_borrow(Clone::clone)
-        && let Some(target) = find(&format!("[data-focus=\"{key}\"]"))
+    if let Some(selector) = PENDING.with_borrow(Clone::clone)
+        && let Some(target) = find(&selector)
     {
         PENDING.set(None);
         reveal(&target);
@@ -376,7 +376,9 @@ fn reveal(target: &Element) {
     let focus = FocusOptions::new();
     focus.set_prevent_scroll(true);
     let _ = element.focus_with_options(&focus);
-    let content_at_top = find(CONTENT).filter(|content| shown_from_top(content, target));
+    let card = target.closest(CARD).ok().flatten();
+    let shown = card.as_ref().unwrap_or(target);
+    let content_at_top = find(CONTENT).filter(|content| shown_from_top(content, shown));
     if let Some(content) = &content_at_top {
         let options = ScrollToOptions::new();
         options.set_top(0.0);
@@ -391,7 +393,7 @@ fn reveal(target: &Element) {
         ScrollLogicalPosition::Center
     });
     scroll.set_inline(ScrollLogicalPosition::Nearest);
-    element.scroll_into_view_with_scroll_into_view_options(&scroll);
+    shown.scroll_into_view_with_scroll_into_view_options(&scroll);
 }
 
 fn shown_from_top(content: &Element, target: &Element) -> bool {
@@ -427,6 +429,13 @@ mod tests {
         assert_eq!(key(0, "ArrowLeft"), Some(Key::Move(Direction::Left)));
         assert_eq!(key(0, "Escape"), Some(Key::Back));
         assert_eq!(key(65, "a"), None);
+    }
+
+    #[test]
+    fn only_moving_and_winding_keys_repeat_while_held() {
+        assert!(repeats(Key::Move(Direction::Right)));
+        assert!(repeats(Key::Rewind) && repeats(Key::FastForward));
+        assert!(!repeats(Key::Select) && !repeats(Key::Back) && !repeats(Key::PlayPause));
     }
 
     #[test]

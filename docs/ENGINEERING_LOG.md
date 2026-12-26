@@ -55,13 +55,12 @@ StreamVault/            one crate, one device feature per build
 │   │                   update, Downloads view; macos.rs and windows.rs
 │   ├── tv/             TVs only: remote focus engine, IndexedDB storage,
 │   │                   remote key handling, update through boot.js
-│   ├── deploy/         the installer, `desktop` or `tv`, each device with
-│   │                   macos.rs and windows.rs for the computer it runs on:
-│   │                   desktop/ (StreamVault.app on macOS, a per-user
-│   │                   install on Windows, from the release or this clone),
-│   │                   tv/ (discover the TV, get the bundle, then tizen or
-│   │                   android: install the tools, sign, install, launch)
-│   └── build.rs        Windows: AppIcon.ico as an exe resource
+│   └── deploy/         the installer, `desktop` or `tv`, each device with
+│                       macos.rs and windows.rs for the computer it runs on:
+│                       desktop/ (StreamVault.app on macOS, a per-user
+│                       install on Windows, from the release or this clone),
+│                       tv/ (discover the TV, get the bundle, then tizen or
+│                       android: install the tools, sign, install, launch)
 ├── assets/             style.css and player.js for every device; tv.css
 │                       (10-foot overlay), storage.js and boot.js (the update
 │                       loader) for the TV, hls.js for the TV and Windows
@@ -74,6 +73,7 @@ StreamVault/            one crate, one device feature per build
 │                       installer, or builds it from a clone), update.sh
 │                       (dependencies), bundle.sh (`tv`: the signed TV update)
 ├── .github/workflows/  deploy.yml (one release per version, a job per device)
+├── build.rs            Windows: AppIcon.ico as an exe resource
 └── index.html          boot page of the web build (viewport 960, dark background)
 ```
 
@@ -615,46 +615,45 @@ behind it are at its height, and Down goes to what is on screen. The ranking is 
 Rust with unit tests (`remote.rs`). A move that enters a group (`role="group"`, the
 season chips) from outside lands on its selected member (`aria-pressed`), the roving
 focus of WAI-ARIA, so Up from the episodes reaches the season they belong to; a hero's
-buttons are entered the same way, by _Play_.
+buttons are entered the same way, by _Play_. A card of Continue Watching and its ✕
+scroll the page alike, by the card, and removing the last one moves the focus to the
+first title of the next row.
 
 Focus survives screen changes: navigating stores the focused element's `data-focus` key
 in the history, Return restores it, and a `MutationObserver` gives focus to the first
-`[data-focus]` element whenever nothing is focused (_Play_ of the slideshow at start-up
-and of a details page, first result after a search). A series' _Play_ is
-`aria-disabled`, not `disabled`, until its episodes load: it keeps the focus, also when
-there are none, so the arrows always start from somewhere. Return on Home first brings a
-scrolled catalogue back to the slideshow, so the navbar and the search are one press
-away; only Return at the top leaves the app.
+`[data-focus]` element of the page whenever nothing is focused (_Play_ of the slideshow
+at start-up and of a details page). _Done_ leaves the focus on the magnifier, so
+something is always focused while the sites answer and Return from the results comes
+back to the search bar; the first result takes it when it arrives, unless the focus has
+moved meanwhile. On computers, going back to the results puts the cursor in the field. A
+series' _Play_ is `aria-disabled`, not `disabled`, until its episodes load: it keeps the
+focus, also when there are none, so the arrows always start from somewhere. Return on
+Home first brings a scrolled catalogue back to the slideshow, so the navbar and the
+search are one press away; only Return at the top leaves the app.
 
-Home is StreamingCommunity's own: a slideshow of up to thirty trending titles that
-are out (`billboard.rs`) and one row per slider (`shelf.rs`). The page brings the first
-three rows; the next six are asked for near the bottom, so their posters do not
-delay the slideshow's image at start-up. A row shows twenty titles and ends in
-_See all_, which opens the category's page (`category_view.rs`): the whole grid,
-which asks for its next 60 titles near the bottom. The slideshow has no timer in
-Rust: the bar on the current title of its rail is a CSS animation whose
-`animationend` turns the slide, so hover, keyboard focus and scrolling pause it with
-`animation-play-state` and reduced motion removes it. The bar starts once the
-slide's image has loaded or failed. On the TV the slideshow keeps going while the
-remote is on it, so a press right after it turns by itself is for the title that was
-there. A row's offset is kept by its title, because a page change
-unmounts Home; Continue Watching starts over after playing something, which moves to
-its front.
+Home is StreamingCommunity's own: a slideshow of up to thirty trending titles that are
+out (`billboard.rs`) and one row per slider (`shelf.rs`). The page brings the first
+three rows; the next six are asked for near the bottom, so their posters do not delay
+the slideshow's image at start-up. A row shows twenty titles and ends in _See all_,
+which opens the category's page (`category_view.rs`): the whole grid, which asks for its
+next 60 titles near the bottom. The slideshow has no timer in Rust: an empty element
+(`billboard-timer`) has a CSS animation (of `opacity`, which costs no CPU; one without
+keyframes runs on every frame) whose `animationend` turns the slide, so hover, keyboard
+focus and scrolling pause it with `animation-play-state` and reduced motion removes it.
+It starts once the slide's image has loaded or failed. On the TV the slideshow keeps
+going while the remote is on it, so a press right after it turns by itself is for the
+title that was there. A row's offset is kept by its title, because a page change
+unmounts Home; Continue Watching starts over after playing something, which moves to its
+front.
 
-The rail shows the posters of the current title and the five that follow, instead
-of thirty dots: past seven or eight, dots say neither where you are nor what comes
-next ([Baymard](https://baymard.com/blog/page-control-ui)). It is a shortcut for
-the mouse (`tabindex="-1"`, which the remote also skips). The arrows at the edges,
-and Left and Right on the keyboard, do the same. With the remote the focus engine
-presses those arrows when it finds nothing on that side, because a key may arrive
-without its name (§10.2). A held key turns one title only: thirty in a row ask for
-more images than the site allows.
+Nothing on the slideshow says which title is next or how many there are, by choice of
+its owner. The arrows at the edges, and Left and Right on the keyboard, change the
+title. With the remote the focus engine presses those arrows when it finds nothing on
+that side, because a key may arrive without its name (§10.2). A held key turns one
+title only: thirty in a row ask for more images than the site allows.
 Both neighbours of the slide are loaded ahead. The old image stays under the new
 one only if the new one is ready to fade in; otherwise the title's own poster,
 blurred, holds its place, so a title never shows another title's image.
-
-The rail is one strip that slides whole: every poster has its own place, counted
-without end, so going past the last title keeps moving the same way.
 
 A row's arrows move it by whole cards (`turn_row.js`): `scrollLeft` goes to its final,
 aligned value at once and the strip travels there with an additive `transform`
@@ -1195,7 +1194,7 @@ a clean Windows needs no Visual C++ redistributable. The `macos` job builds
 `StreamVault-macos` and `StreamVault-install-macos` for arm64 and x86_64, joins
 each pair with `lipo` and signs them ad hoc: files downloaded with `curl` or by
 the installer carry no quarantine attribute, so Gatekeeper does not stop them
-without a Developer ID. `src/build.rs` links
+without a Developer ID. `build.rs` links
 `resources/desktop/windows/AppIcon.ico`, the app logo
 `assets/img/raster/logo_raster_small.png` at 16 to 256 px, as resource 32512,
 which `dioxus-desktop` also loads for the window and taskbar icon;
@@ -1343,6 +1342,9 @@ Samsung installs use no external tool on either.
 | 95  | a title opens scrolled down                                  | every screen shared one scroll container, so a scroll of the last screen that arrived after the change was saved as the new one's                                  | each screen has its own: `content` keys its `main` by it, at the root, as Dioxus ignores a nested `key`       |
 | 96  | a new search opens halfway down its results                  | a scroll of the last results that arrived after the answer was saved as the position of the new ones                                                               | the search forgets its position in an effect (`queue_effect`), once the new results are drawn                 |
 | 97  | the top bar stays solid on a page that is at its top         | a new container starts at 0, so putting it at 0 sends no scroll event and the bar keeps what it had                                                                | `restore_scroll` sends the event itself                                                                       |
+| 98  | TV: the page jumps to the slideshow when the ✕ is focused    | the ✕ is at the top of its card, so it alone fits on the screen with the page at its top, although its card does not                                               | the page is scrolled by the card, not by the ✕ (`reveal`)                                                     |
+| 99  | TV: Return from a search goes to the slideshow               | _Done_ took the focus off the field before the page changed, so the history had nothing to give it back to                                                         | _Done_ moves it to the magnifier, which has a `data-focus` key                                                |
+| 100 | TV: OK held on a title also plays it                         | the remote repeats a held key, and each repeat pressed whatever had the focus by then; a held Return left the app                                                  | only the arrows, Rewind and Fast forward repeat (`remote.rs`)                                                 |
 
 ---
 

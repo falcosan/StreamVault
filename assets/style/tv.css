@@ -43,6 +43,6 @@
   animation: none;
 }
 
-.app:not(.scrolled) .billboard:has(:focus-visible) .billboard-thumb::after {
+.app:not(.scrolled) .billboard:has(:focus-visible) .billboard-timer {
   animation-play-state: running;
 }

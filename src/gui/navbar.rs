@@ -51,6 +51,7 @@ pub fn Navbar() -> Element {
                 button {
                     id: "search-go",
                     class: "search-go",
+                    "data-focus": "search",
                     aria_label: t.submit_search,
                     onclick: move |_| {
                         if query.peek().trim().is_empty() {

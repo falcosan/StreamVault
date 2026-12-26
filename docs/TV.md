@@ -225,7 +225,7 @@ TV and Fire TV alike, because what changes between versions is the web bundle
 | Stop                    |                                                                      | stop                                                                              |
 
 Search: OK on the magnifier opens the TV keyboard, _Done_ searches, _Cancel_
-or Return closes it.
+or Return closes it. Return from the results goes back to the magnifier.
 
 Player: the progress bar is focused when the controls appear; below it are
 Play/Pause, Audio, Subtitles and Next episode. Seeking moves the bar and the
